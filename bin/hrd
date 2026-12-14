@@ -224,7 +224,7 @@ def palette_entries(home):
                                  ["orchestrate", "--model", fam], f"task linear hrd orchestrator new {fam}"))
     palette.append(entry("Restore ticket orchestrators", "restore", ["restore"], "restart reboot resume hrd restore"))
     (dst / "mod.json").write_text(json.dumps({"place": "none", "palette": palette}, indent=2) + "\n")
-    print(f"palette entries written to {dst} (the first one uses this machine's default orchestrator)")
+    print(f"palette entries written to {dst} (the first one picks the vendor at random)")
     # Cmd+Shift+N: only when the key is free or already ours, since it is the user's file.
     keys = app_home / "keys.json"
     try:

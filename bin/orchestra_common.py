@@ -194,8 +194,10 @@ def resolve(shared, spec, tier):
     """(family, model) for what the user named: nothing, a family, an alias, a model id or family:model."""
     reg, av = registry(shared), available(shared)
     usable = [f for f in reg["families"] if av[f]["ok"] and av[f]["tiers"].get(tier)]
-    if not spec and tier == "orchestrator" and config().get("orchestrator") in usable:
-        spec = config()["orchestrator"]             # this machine's choice, from `setup`
+    if not spec and tier == "orchestrator":
+        pool = orchestrator_pool(shared)
+        if pool:                                    # one vendor per new ticket, at random
+            spec = random.choice(pool)
     if not spec:
         if not usable:
             die(f"no {tier} model is available on this machine: run `{PROG} models` to see why")
@@ -216,14 +218,28 @@ def resolve(shared, spec, tier):
     return fam, model
 
 
+def orchestrator_pool(shared):
+    """The vendors a new ticket's orchestrator is picked from at random.
+
+    The config's "orchestrator" is one family (always that one) or a list; without it, "orchestrator_random"
+    in models.json, or every family. Only vendors usable on this machine are kept."""
+    reg, av = registry(shared), available(shared)
+    want = config().get("orchestrator") or reg.get("orchestrator_random") or list(reg["families"])
+    want = [want] if isinstance(want, str) else want
+    return [f for f in want if f in av and av[f]["ok"] and av[f]["tiers"].get("orchestrator")]
+
+
 def reviewers(shared, wanted=None):
-    """The plan reviewers: one per family, different vendors, in the order of models.json. [(family, model)]"""
+    """The plan reviewers: different vendors, picked at random when more are usable than a review takes. [(family, model)]"""
     reg, av = registry(shared), available(shared)
     if wanted:
         return [resolve(shared, w, "reviewer") for w in wanted]
     fams = [f for f in reg["families"] if av[f]["ok"] and av[f]["tiers"].get("reviewer")]
     chosen = [f for f in config().get("reviewers") or [] if f in fams]
-    fams = chosen or fams[:int(reg.get("reviewers", 2))]
+    fams, count = chosen or fams, int(reg.get("reviewers", 2))
+    if len(fams) > count:
+        picked = random.sample(fams, count)
+        fams = [f for f in fams if f in picked]
     if not fams:
         die(f"no reviewer model is available on this machine: run `{PROG} models` to see why")
     return [(f, av[f]["tiers"]["reviewer"]) for f in fams]
@@ -290,8 +306,11 @@ def cmd_setup(shared):
             die(f"'{raw}' is not one of the numbers above")
         return picked if many else picked[0]
 
-    c["orchestrator"] = ask(("Default orchestrator (the model you plan with):", "orchestrator"), [c.get("orchestrator") or ok[0]], False)
-    c["reviewers"] = ask(("Plan reviewers (pick two vendors when you can):", "reviewer"), c.get("reviewers") or ok[:2], True)
+    old = c.get("orchestrator") or ok
+    c["orchestrator"] = ask(("Orchestrators, the models you plan with (one is picked at random per new ticket):", "orchestrator"),
+                            [old] if isinstance(old, str) else old, True)
+    c["reviewers"] = ask((f"Plan reviewers ({registry(shared).get('reviewers', 2)} are picked at random per review, always different vendors):",
+                          "reviewer"), c.get("reviewers") or ok, True)
     c["workers"] = ask(("Workers (one is picked at random per round):", "worker"), c.get("workers") or ok, True)
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
     CONFIG.write_text(json.dumps(c, indent=2) + "\n")
@@ -483,7 +502,8 @@ def orchestrate(mux, shared, root_dir, helper, model_spec, resume, task, claude_
     family, model = resolve(shared, spec, "orchestrator")
     os.environ["ORCHESTRA_AGENT"] = f"{family}:{model}"         # `task` and `adopt` record it in task.json
     argv = orchestrator_argv(shared, family, model, prompt, claude_settings_path, root_dir, helper)
-    print(f"{PROG}: orchestrator on {model} ({family})", file=sys.stderr)
+    how = ", picked at random" if not spec and len(orchestrator_pool(shared)) > 1 else ""
+    print(f"{PROG}: orchestrator on {model} ({family}{how})", file=sys.stderr)
     os.execvp(argv[0], argv)
 
 

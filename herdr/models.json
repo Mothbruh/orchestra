@@ -1,6 +1,7 @@
 {
-  "_comment": "Each family is one agent CLI. Tiers list model ids, best first: the first one the CLI offers on this machine is used. Families are tried in this order for the default orchestrator and for the two plan reviewers. A copy of this file at ~/.config/orchestra/models.json overrides it.",
+  "_comment": "Each family is one agent CLI. Tiers list model ids, best first: the first one the CLI offers on this machine is used. A new ticket's orchestrator, the plan reviewers (\"reviewers\" of them, always different vendors) and each round's worker are picked at random among the vendors usable on this machine. A copy of this file at ~/.config/orchestra/models.json overrides it.",
   "reviewers": 2,
+  "orchestrator_random": ["claude", "agy", "codex"],
   "worker_random": ["claude", "agy", "codex"],
   "families": {
     "claude": {

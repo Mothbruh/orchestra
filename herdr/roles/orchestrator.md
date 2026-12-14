@@ -94,9 +94,9 @@ $T/approved-<repo>      the commit the user approved for publishing
 1. **Plan, round 1.** Ask what the task is and which repo. Find or create the Linear ticket,
    then `$H task <repo> <TICKET> "<summary>"`. Work the plan out with the user and write
    `$T/plan-1.md`.
-2. **Plan review.** `$H review <TICKET>` starts read-only reviewers in parallel, one per
-   vendor available on this machine (two by default), each on its vendor's reviewer-tier
-   model. If it says only one vendor is available, tell the user the review is not
+2. **Plan review.** `$H review <TICKET>` starts read-only reviewers in parallel, from
+   different vendors (two by default, picked at random when more are available), each on its
+   vendor's reviewer-tier model. If it says only one vendor is available, tell the user the review is not
    cross-vendor. `--with <model>,<model>` only when the user names the reviewers.
 3. **Present the reviews as Q1 to QN.** Read every report in full. Merge them into one
    numbered list, most important first. Say which reviewer raised each point and what none of

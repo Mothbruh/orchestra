@@ -69,13 +69,14 @@ Anything it would overwrite is kept next to it as `<name>.bak-<date>`.
    decline, run `claude` once in each repo and accept, or the first Claude reviewer on that
    repo stops at the prompt.
 3. Command palette > **New ticket orchestrator**. A tab opens and asks what the task is.
-   There is one entry per model you can orchestrate with.
+   That entry picks the vendor at random; there is also one entry per model you can
+   orchestrate with.
 
 **Rex**
 
 1. Run `<repos>/.orchestra/bin/rxd init` once. It makes a session named `Repos` with a
    `general` tab: start your agent there.
-2. Option+Cmd+O opens a new ticket orchestrator and asks which model.
+2. Option+Cmd+O opens a new ticket orchestrator and asks which model, or Random.
 
 Then answer the orchestrator. The rest of the flow:
 
@@ -100,6 +101,11 @@ Each ticket's files are in `<repos>/.orchestra/<TICKET>/`.
 
 A vendor is used only when its CLI is installed **and** signed in, and a model only when
 that CLI offers it to your account.
+
+Each role is filled at random from the vendors you can use, so no single model plans, reviews
+and writes everything: a new ticket's orchestrator, the two plan reviewers (always two
+different vendors) and each round's worker. `hrd setup` narrows the vendors per role; choosing
+one vendor for a role fixes it.
 
 | Tier | Job | Claude | Gemini (`agy`) | GPT (`codex`) |
 |---|---|---|---|---|
@@ -127,13 +133,14 @@ that CLI offers it to your account.
   "root": "/Users/you/Repos",
   "repos": ["api", "web"],
   "teams": { "api": "ENG" },
-  "orchestrator": "claude",
+  "orchestrator": ["claude", "agy"],
   "reviewers": ["claude", "agy"],
   "workers": ["claude", "agy"]
 }
 ```
 
-`repos` is optional: without it, every git checkout directly inside `root` can be used.
+`orchestrator`, `reviewers` and `workers` are the vendors each role is picked from at random;
+leave one out to use every vendor you have. `repos` is optional: without it, every git checkout directly inside `root` can be used.
 `teams` gives the default Linear team per repo; without it the orchestrator asks.
 
 ## What is and is not verified

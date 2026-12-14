@@ -373,10 +373,13 @@ rex.action{
     end
     table.sort(items, function(a, b) return a.id < b.id end)
     if #items > 1 then
+      table.insert(items, 1, { id = "random", title = "Random", subtitle = "one of the vendors below", icon = "terminal" })
       local family = rex.ui.pick{ title = "Orchestrator model", items = items }
       if not family then return end
-      argv[#argv + 1] = "--model"
-      argv[#argv + 1] = family
+      if family ~= "random" then
+        argv[#argv + 1] = "--model"
+        argv[#argv + 1] = family
+      end
     end
     local w, err = rex.session.new_window{ session_id = state.home_session, window_label = "new task",
                                            layout = block(argv, ROOT) }
