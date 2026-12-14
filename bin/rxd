@@ -1,0 +1,825 @@
+#!/usr/bin/env python3
+"""rxd: Rex orchestration helper (the Rex counterpart of `hrd`).
+
+One Linear ticket = one orchestrator session (a tab in the Repos session), one branch
+named exactly after the ticket (ENG-1234), one worktree per repo it touches, one
+Rex session per worktree. Reviewers and workers are tabs in the ticket's session.
+
+  rxd init                                   record the Repos session and its general window (creates them if run outside Rex)
+  rxd models [--refresh] [--json]            which CLIs are installed and signed in, and the model each tier uses
+  rxd new [--model M]                        open a new ticket orchestrator tab in the Repos session
+                                             (M: a family, an alias, a model id or family:model; see `rxd models`)
+  rxd adopt <TICKET>                         make this session the orchestrator of an existing ticket
+  rxd restore [--nudge]                      after a restart: bring back every open ticket's orchestrator
+  rxd close <TICKET> [--keep-worktree]       the ticket is finished: stop its agents, end its session, remove its worktree
+  rxd find <words...>                        open Linear tickets that match, and what already exists for each here
+  rxd task <repo> <TICKET> "<summary>" [--confirmed-new]   worktree + upstream + session + task folder
+  rxd review <TICKET> [--round N] [--repo R] [--with M,M]      one reviewer per vendor; --with names them
+  rxd approve-plan <TICKET> [--round N]      record the user's sign-off on plan-N.md
+  rxd work <TICKET> [--round N] [--repo R] [--model random|M]
+  rxd wait <TICKET> [--any] [--for MIN]      block until the ticket's agents have reported, or one needs the user
+  rxd read <name> [--lines N]                print an agent's screen
+  rxd show <TICKET> [--repo R] [--last]      nvim diff of the branch, shown to the user
+  rxd approve <TICKET> [--repo R]            record the user's sign-off on the current HEAD
+  rxd template <repo>                        path of the PR description template to fill
+  rxd pr <TICKET> --summary "<one sentence>" --body-file F [--repo R] [--draft]
+  rxd stop <name>                            end a reviewer or worker and close its tab
+  rxd status [TICKET]
+  rxd report <TICKET> <name>                 (agents only) tell the ticket's orchestrator the report is written
+  rxd ticket-new <TEAM> "<title>" [--description-file F]   rxd ticket-state <TICKET> started|review
+  rxd ticket-link <TICKET> <url> [--title T]               for agents without Linear tools of their own
+
+`approve-plan`, `approve` and `pr` are run only after the user said so in this session.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import orchestra_common as oc
+
+ROOT = oc.root("RXD_REPOS_ROOT")
+ORCH = ROOT / ".orchestra"
+SHARED = ORCH / "herdr"            # role files, guard hook, model list and PR template, shared with hrd
+RXDIR = ORCH / "rex"
+WORKTREES = ROOT / ".worktrees"
+REPOS = oc.repos(ROOT)
+TICKET_RE = re.compile(r"^[A-Z][A-Z0-9]*-[0-9]+$")
+SELF = oc.helper_path(ROOT, "rxd")
+# Rex puts `rex` on PATH inside its own terminals only.
+REX = shutil.which("rex") or "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+
+STATE = RXDIR / "state.json"
+HOME_LABEL = "Repos"
+SHELLS = oc.SHELLS
+
+
+def die(msg):
+    print(f"rxd: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def sh(args, cwd=None, check=True):
+    r = subprocess.run(args, cwd=cwd, text=True, capture_output=True)
+    if check and r.returncode != 0:
+        die(f"{' '.join(shlex.quote(str(a)) for a in args)}\n{r.stderr.strip() or r.stdout.strip()}")
+    return r
+
+
+def git(repo_dir, *args, check=True):
+    return sh(["git", "-C", str(repo_dir), *args], check=check)
+
+
+# ---------------------------------------------------------------- Rex
+
+def rex(*args, check=True):
+    r = sh([REX, *args], check=False)
+    if r.returncode != 0 and "connecting to Rex server" in r.stderr:
+        # An agent's command sandbox (AGY in auto mode, Codex) blocks the server's socket. Answering "gone" or
+        # "not running" from here would be wrong, so stop and say how to run the command properly.
+        print("rxd: cannot reach the Rex server from this process: " + r.stderr.strip().splitlines()[-1][-160:] +
+              "\nIf you are an agent whose commands run in a sandbox, run this same rxd command again outside the "
+              "sandbox (AGY: BypassSandbox; Codex: request escalation). Do not act on any output printed above.",
+              file=sys.stderr)
+        sys.exit(3)
+    if check and r.returncode != 0:
+        die(f"{' '.join(shlex.quote(str(a)) for a in [REX, *args])}\n{r.stderr.strip() or r.stdout.strip()}")
+    return r
+
+
+def rexj(*args, check=True):
+    r = rex(*args, check=check)
+    try:
+        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+    except ValueError:
+        return None
+
+
+def at(block):
+    """Target flags for a block. A full block id also names its session; without -s, Rex looks only in the caller's own."""
+    return ["-s", block, "-b", block]
+
+
+def sessions():
+    return (rexj("ls", "--json") or {}).get("sessions", [])
+
+
+def session_alive(sid):
+    return bool(sid) and any(s["session_id"] == sid for s in sessions())
+
+
+def block_info(block):
+    """{'session_id', 'window_id', 'label'} of a live block, or None."""
+    d = rexj("block", "inspect", block, "-s", block, "--json", check=False) if block else None
+    if not d or "block" not in d:
+        return None
+    return {"session_id": d.get("session_id"), "window_id": d["block"].get("window_id"), "label": d["block"].get("label")}
+
+
+def foreground(block):
+    d = rexj("block", "call", *at(block), "process", check=False) or {}
+    return (d.get("foreground") or d.get("child") or {}).get("name")
+
+
+def program_status(block):
+    """What the program in the block last reported (OSC 7501): (state, kind). Claude Code reports; AGY does not."""
+    d = rexj("block", "call", *at(block), "program_status", check=False) or {}
+    recs = d.get("records") or []
+    for r in recs:
+        if r.get("state") == "blocked":
+            return "blocked", r.get("kind")
+    root = next((r for r in recs if not r.get("id")), recs[0] if recs else {})
+    return root.get("state"), None
+
+
+def type_line(block, text):
+    """Type one line into a terminal and submit it."""
+    rex("send", *at(block), text)
+    time.sleep(0.3)
+    rex("send-key", *at(block), "enter")
+
+
+def show_user(session, window=None):
+    """Switch the Rex app to a session. Needs Remote Control in the app; without it, say where to look."""
+    args = ["do", "session.select", f"session_id={session}"] + ([f"window_id={window}"] if window else [])
+    if rex(*args, check=False).returncode == 0:
+        return True
+    app = next((c for c in (rexj("client", "ls", "--json", check=False) or {}).get("clients", [])
+                if (c.get("info") or {}).get("kind") == "app"), None)
+    return bool(app) and rex("-C", app["client_id"], *args, check=False).returncode == 0
+
+
+def me():
+    b = os.environ.get("REX_BLOCK")
+    if not b:
+        die("REX_BLOCK is not set: run this from a Rex terminal")
+    return b
+
+
+def env_flags():
+    return ["--env", f"RXD_REPOS_ROOT={ROOT}"] if "RXD_REPOS_ROOT" in os.environ else []
+
+
+# ---------------------------------------------------------------- task files
+
+def task_dir(ticket):
+    if not TICKET_RE.match(ticket):
+        die(f"'{ticket}' is not a Linear ticket id (expected e.g. ENG-1234)")
+    return ORCH / ticket
+
+
+def load(ticket):
+    f = task_dir(ticket) / "task.json"
+    if not f.exists():
+        die(f"no task for {ticket}; run `rxd task <repo> {ticket} \"<summary>\"` first")
+    return json.loads(f.read_text())
+
+
+def save(ticket, task):
+    (task_dir(ticket) / "task.json").write_text(json.dumps(task, indent=2) + "\n")
+
+
+def open_tasks():
+    for f in sorted(ORCH.glob("*/task.json")):
+        task = json.loads(f.read_text())
+        if task.get("mux") == "rex" and not task.get("closed"):
+            yield f, task
+
+
+def pick_repo(task, repo):
+    repos = task["repos"]
+    if repo:
+        if repo not in repos:
+            die(f"{task['ticket']} has no worktree in {repo} (has: {', '.join(repos)})")
+        return repo, repos[repo]
+    if len(repos) != 1:
+        die(f"{task['ticket']} spans {', '.join(repos)}; pass --repo")
+    return next(iter(repos.items()))
+
+
+def base_branch(repo_dir):
+    r = git(repo_dir, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+    if r.returncode != 0:
+        die(f"{repo_dir.name}: origin/HEAD is not set; run `git -C {repo_dir} remote set-head origin -a`")
+    return r.stdout.strip().split("/", 1)[1]
+
+
+def latest_round(tdir):
+    n = [int(m.group(1)) for p in tdir.glob("plan-*.md") if (m := re.fullmatch(r"plan-(\d+)\.md", p.name))]
+    if not n:
+        die(f"no plan-N.md in {tdir}")
+    return max(n)
+
+
+def state():
+    return json.loads(STATE.read_text()) if STATE.exists() else {}
+
+
+def home_session():
+    home = state().get("home_session")
+    if not session_alive(home):
+        die("the Repos session is not recorded or is gone: run `rxd init`")
+    return home
+
+
+def ticket_session(ticket, repo, info, summary, first):
+    """The Rex session on a ticket's worktree; made again if it is gone. Returns (session id, changed)."""
+    if session_alive(info.get("session")):
+        return info["session"], False
+    label = f"{ticket} {summary}"[:60] + ("" if first else f" ({repo})")
+    made = rexj("new", label, "-c", info["worktree"], "--window", "shell", "--json")
+    info["session"] = made["session_id"]
+    return info["session"], True
+
+
+def claim(ticket, summary):
+    """Tie the calling session to a ticket: name its tab, record it in task.json."""
+    b = os.environ.get("REX_BLOCK")
+    if not b or b == state().get("general_block"):
+        return None                                  # the general window never becomes a ticket's orchestrator
+    info = block_info(b)
+    if not info:
+        return None
+    rex("window", "rename", info["window_id"], f"{ticket} {summary}"[:60], "-s", info["session_id"], check=False)
+    rex("block", "rename", b, f"{ticket.lower()}-orch", "-s", b, check=False)
+    task = load(ticket)
+    task["orchestrator"] = b
+    task["mux"] = "rex"
+    oc.record_orchestrator(task)
+    task.pop("closed", None)
+    task.pop("claude_session", None)             # a new session; its Stop hook records its own id
+    save(ticket, task)
+    return b
+
+
+# ---------------------------------------------------------------- Linear (duplicate check)
+
+linear, words, open_matches, likely_duplicates = oc.linear, oc.words, oc.open_matches, oc.likely_duplicates
+
+
+def local_state(ticket):
+    """What already exists on this machine for a ticket: task folder, worktrees, branches."""
+    out = []
+    f = ORCH / ticket / "task.json"
+    if f.exists():
+        t = json.loads(f.read_text())
+        out.append("task folder (" + ("closed" if t.get("closed") else "open") + f", {t.get('mux', 'herdr')})")
+    for repo in REPOS:
+        d = ROOT / repo
+        if (WORKTREES / repo / ticket).exists():
+            out.append(f"worktree in {repo}")
+        elif (d / ".git").exists():
+            if git(d, "show-ref", "--verify", "--quiet", f"refs/heads/{ticket}", check=False).returncode == 0:
+                out.append(f"local branch in {repo}")
+            elif git(d, "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{ticket}", check=False).returncode == 0:
+                out.append(f"branch on origin in {repo}")
+    return out
+
+
+def print_matches(matches):
+    for n in matches:
+        who = (n.get("assignee") or {}).get("name") or "unassigned"
+        if (n.get("assignee") or {}).get("isMe"):
+            who = "you"
+        here = local_state(n["identifier"])
+        print(f"{n['identifier']}  [{n['state']['name']}, {who}]  {n['title']}")
+        print(f"    {n['url']}")
+        print("    here: " + (", ".join(here) if here else "nothing yet (no branch, worktree or task folder)"))
+
+
+def cmd_find(a):
+    matches = open_matches(" ".join(a.words))
+    if matches is None:
+        die("could not search Linear: " + oc.NO_KEY)
+    if not matches:
+        print("No open Linear ticket matches. Ask the user before creating one.")
+        return
+    print_matches(matches)
+    print("\nShow these to the user and ask whether the task is one of them before creating a ticket. "
+          "To work on one, run `rxd task <repo> <TICKET> \"<summary>\"` with its id: an existing branch or worktree is picked up.")
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_init(a):
+    RXDIR.mkdir(parents=True, exist_ok=True)
+    b = os.environ.get("REX_BLOCK")
+    info = block_info(b) if b else None
+    if info:                                     # run from the general window itself
+        home = info["session_id"]
+        rex("window", "rename", info["window_id"], "general", "-s", home, check=False)
+    else:                                        # run from outside Rex: find or make the Repos session
+        home = next((s["session_id"] for s in sessions() if s.get("label") == HOME_LABEL), None)
+        if home:
+            wins = (rexj("session", "inspect", home, "--json") or {}).get("windows", [])
+            gen = next((w for w in wins if w.get("label") == "general"), wins[0] if wins else None)
+            b = gen["focused_block_id"] if gen else None
+        else:
+            made = rexj("new", HOME_LABEL, "-c", str(ROOT), "--window", "general", "--json")
+            home, b = made["session_id"], made["initial_windows"][0]["block_ids"][0]
+    STATE.write_text(json.dumps({"home_session": home, "general_block": b}, indent=2) + "\n")
+    print(f"Repos session {home}\ngeneral window {b}")
+
+
+def cmd_new(a):
+    home = home_session()
+    argv = [SELF, "orchestrate"] + (["--model", a.model] if a.model else [])
+    out = rexj("window", "new", "new task", "-s", home, "-c", str(ROOT), *env_flags(), "--json", "--", *argv)
+    shown = show_user(home, out.get("window_id"))
+    print(json.dumps({**out, "shown": shown}))
+    if not shown:
+        print("rxd: could not switch the Rex app (Remote Control is off): open the 'new task' tab in the Repos session",
+              file=sys.stderr)
+
+
+def orchestrator_settings():
+    """Every ticket orchestrator runs with a Stop hook that records its session and keeps notes.md current."""
+    RXDIR.mkdir(parents=True, exist_ok=True)
+    f = RXDIR / "orchestrator-settings.json"
+    env = f"RXD_REPOS_ROOT={shlex.quote(str(ROOT))} " if "RXD_REPOS_ROOT" in os.environ else ""
+    cmd = f"{env}python3 {shlex.quote(SELF)} hook-stop"
+    f.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": cmd}]}]}}, indent=2) + "\n")
+    return str(f)
+
+
+def cmd_orchestrate(a):
+    task = load(a.resume) if a.resume else {}
+    oc.orchestrate("Rex", SHARED, ROOT, SELF, a.model, a.resume, task, orchestrator_settings())
+
+
+def my_ticket():
+    b = os.environ.get("REX_BLOCK")
+    for f, task in open_tasks():
+        if b and task.get("orchestrator") == b:
+            return f, task
+    return None, None
+
+
+def cmd_hook_stop(a):
+    """Claude Code Stop hook for ticket orchestrators. Exit 2 sends the message back to the session."""
+    try:
+        call = json.load(sys.stdin)
+    except Exception:
+        call = {}
+    f, task = my_ticket()
+    if not f:
+        return                                   # no ticket claimed yet
+    sid = call.get("session_id")
+    if sid and task.get("claude_session") != sid:
+        task = json.loads(f.read_text())
+        task["claude_session"] = sid
+        f.write_text(json.dumps(task, indent=2) + "\n")
+    if call.get("stop_hook_active"):
+        return                                   # already reminded once this turn
+    tdir = f.parent
+    notes = tdir / "notes.md"
+    newer = [p.name for p in tdir.iterdir()
+             if p.is_file() and p.name not in ("notes.md", "task.json") and not p.name.startswith(".")
+             and (not notes.exists() or p.stat().st_mtime > notes.stat().st_mtime)]
+    if newer:
+        print(f"Before you stop: {notes} is older than {', '.join(sorted(newer))}. Update its Decisions and State "
+              "sections now (what the user decided, what is running, what you are waiting on, the next step), "
+              "so this ticket can be picked up after a restart. Then finish your reply.", file=sys.stderr)
+        sys.exit(2)
+
+
+def cmd_restore(a):
+    """Rex resumes Claude Code in its own tab after a server restart. This covers what that leaves out."""
+    env = f"RXD_REPOS_ROOT={shlex.quote(str(ROOT))} " if "RXD_REPOS_ROOT" in os.environ else ""
+    for f, task in open_tasks():
+        ticket, b = task["ticket"], task.get("orchestrator")
+        fg = foreground(b) if b and block_info(b) else None
+        how = "its recorded session" if task.get("claude_session") else "the ticket folder (no session recorded)"
+        if oc.running_agent(fg):
+            if a.nudge:
+                type_line(b, f"Rex was restarted and you are still the ticket orchestrator for {ticket}. Follow 'After a restart' "
+                             f"in {SHARED / 'roles' / 'orchestrator.md'} now.")
+                print(f"{ticket}: orchestrator {b} is running; told it to re-check the ticket")
+            else:
+                print(f"{ticket}: orchestrator {b} is running (after a restart, `rxd restore --nudge` makes it re-read the ticket)")
+        elif fg in SHELLS:      # the tab came back as a shell: start the session in it
+            type_line(b, f"{env}{shlex.quote(SELF)} orchestrate --resume {ticket}")
+            print(f"{ticket}: restarted the orchestrator in {b} from {how}")
+        else:
+            out = rexj("window", "new", f"{ticket} {task['summary']}"[:60], "-s", home_session(), "-c", str(ROOT),
+                       "--focus=false", *env_flags(), "--json", "--", SELF, "orchestrate", "--resume", ticket)
+            task["orchestrator"] = out["block_ids"][0]
+            save(ticket, task)
+            print(f"{ticket}: new orchestrator tab {task['orchestrator']} from {how}")
+
+
+def cmd_close(a):
+    """The user said the ticket is finished: stop its agents, end its sessions, remove its worktrees, keep its folder."""
+    task = load(a.ticket)
+    for name, agent in list(task.get("agents", {}).items()):
+        if block_info(agent["block"]):
+            rex("block", "close", agent["block"], "-s", agent["block"], check=False)
+        print(f"  agent {name} stopped")
+    task["agents"] = {}
+    for repo, info in task["repos"].items():
+        if session_alive(info.get("session")):
+            rex("kill", info["session"], check=False)
+            print(f"  {repo}: session closed")
+        info.pop("session", None)
+        if not a.keep_worktree:
+            print(f"  {repo}: " + oc.remove_worktree(ROOT / repo, info["worktree"]))
+    task["closed"] = True
+    save(a.ticket, task)
+    print(f"{a.ticket} closed. Its folder {task_dir(a.ticket)} is kept; the orchestrator's own tab is the user's to close.")
+
+
+def cmd_adopt(a):
+    task = load(a.ticket)
+    b = claim(a.ticket, task["summary"])
+    if not b:
+        die("run `rxd adopt` from a ticket orchestrator's Rex terminal, not from the general window")
+    task = load(a.ticket)
+    changed = False
+    for i, (repo, info) in enumerate(task["repos"].items()):      # a ticket that came from Herdr has no sessions yet
+        changed |= ticket_session(a.ticket, repo, info, task["summary"], i == 0)[1]
+    if changed:
+        save(a.ticket, task)
+    print(f"{b} now orchestrates {a.ticket}. Read {task_dir(a.ticket)}/notes.md and the files next to it before acting.")
+
+
+def cmd_task(a):
+    if a.repo not in REPOS:
+        die(f"unknown repo '{a.repo}' (one of: {', '.join(REPOS)})")
+    tdir = task_dir(a.ticket)
+    if not (tdir / "task.json").exists() and not a.confirmed_new:
+        dup = likely_duplicates(a.ticket)
+        if dup:
+            print(f"rxd: {a.ticket} was created in the last hour and these open tickets look like the same work:\n", file=sys.stderr)
+            print_matches(dup)
+            die(f"nothing was created. Ask the user: \"did you mean to work on one of these?\" If yes, cancel {a.ticket} in Linear "
+                f"as a duplicate and run `rxd task` with the existing id. Only if the user says {a.ticket} is separate work, "
+                "run this again with --confirmed-new.")
+    repo_dir = ROOT / a.repo
+    base = base_branch(repo_dir)
+    wt = WORKTREES / a.repo / a.ticket
+    branch = a.ticket
+    oc.trust_note(SHARED, repo_dir)
+
+    git(repo_dir, "fetch", "--quiet", "origin", base)
+    existing = [l[9:] for l in git(repo_dir, "worktree", "list", "--porcelain").stdout.splitlines()
+                if l.startswith("worktree ")]
+    if str(wt) not in existing:
+        if wt.exists():
+            die(f"{wt} exists but is not a worktree of {a.repo}")
+        has_local = git(repo_dir, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0
+        has_remote = git(repo_dir, "ls-remote", "--exit-code", "--heads", "origin", branch, check=False).returncode == 0
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        if has_local:
+            git(repo_dir, "worktree", "add", str(wt), branch)
+        elif has_remote:
+            git(repo_dir, "fetch", "--quiet", "origin", f"{branch}:refs/remotes/origin/{branch}")
+            git(repo_dir, "worktree", "add", "--no-track", "-b", branch, str(wt), f"origin/{branch}")
+        else:
+            git(repo_dir, "worktree", "add", "--no-track", "-b", branch, str(wt), f"origin/{base}")
+    # The branch tracks origin/<same name> and nothing else. Set without pushing.
+    git(wt, "config", f"branch.{branch}.remote", "origin")
+    git(wt, "config", f"branch.{branch}.merge", f"refs/heads/{branch}")
+
+    tdir.mkdir(parents=True, exist_ok=True)
+    f = tdir / "task.json"
+    task = json.loads(f.read_text()) if f.exists() else {"ticket": a.ticket, "summary": a.summary, "repos": {}}
+    task["summary"] = a.summary
+    task["mux"] = "rex"
+    info = task["repos"].setdefault(a.repo, {})
+    info.update({"worktree": str(wt), "base": base, "branch": branch})
+    sess, _ = ticket_session(a.ticket, a.repo, info, a.summary, next(iter(task["repos"])) == a.repo)
+    save(a.ticket, task)
+    notes = tdir / "notes.md"
+    if not notes.exists():
+        notes.write_text(f"# {a.ticket} {a.summary}\n\nOrchestrator handoff notes. Keep current: decisions the user made, "
+                         "what is running, what you are waiting on, what comes next.\n\n## Decisions\n\n## State\n")
+    claim(a.ticket, a.summary)
+    print(json.dumps({"ticket": a.ticket, "repo": a.repo, "branch": branch, "upstream": f"origin/{branch}",
+                      "base": base, "worktree": str(wt), "session": sess, "task_dir": str(tdir)}, indent=2))
+
+
+def spawn(ticket, repo, name, tab_name, report, argv):
+    """Start an agent as a tab in the ticket's session and record it in task.json."""
+    if not re.fullmatch(r"[a-z0-9_-]{1,32}", name):
+        die(f"agent name '{name}' is too long or has invalid characters")
+    task = load(ticket)
+    info = task["repos"][repo]
+    old = task.get("agents", {}).get(name)
+    if old and block_info(old["block"]):
+        die(f"{name} is already running ({old['block']}); `rxd stop {name}` first")
+    sess, _ = ticket_session(ticket, repo, info, task["summary"], next(iter(task["repos"])) == repo)
+    (task_dir(ticket) / f".reported-{name}").unlink(missing_ok=True)
+    out = rexj("window", "new", tab_name, "-s", sess, "-c", info["worktree"], "--focus=false", *env_flags(),
+               "--json", "--", *argv)
+    block = out["block_ids"][0]
+    rex("block", "rename", block, name, "-s", block, check=False)
+    task.setdefault("agents", {})[name] = {"block": block, "window": out.get("window_id"), "session": sess,
+                                           "report": str(report)}
+    save(ticket, task)
+    print(f"block={block} name={name} tab={tab_name!r}")
+
+
+def first_message(role, ticket, repo, info, plan, report, name):
+    return (f"You are a Rex {role} for {ticket} in {repo} (branch {info['branch']}, base origin/{info['base']}). "
+            f"Read {SHARED / 'roles' / (role + '.md')} and follow it exactly. "
+            f"Plan: {plan}. Write your full answer to {report}. "
+            f"Then, as your very last step, run this report command: {SELF} report {ticket} {name}")
+
+
+def cmd_review(a):
+    task = load(a.ticket)
+    tdir = task_dir(a.ticket)
+    repo, info = pick_repo(task, a.repo)
+    n = a.round or latest_round(tdir)
+    plan = tdir / f"plan-{n}.md"
+    if not plan.exists():
+        die(f"{plan} is missing: write the first-round plan with the user before review")
+    low = a.ticket.lower()
+    picks = oc.reviewers(SHARED, a.with_.split(",") if a.with_ else None)
+    if len({f for f, _ in picks}) < 2:
+        print("rxd: only one vendor is reviewing this plan, so the review is not cross-vendor: tell the user "
+              "(`rxd models` shows what is available)", file=sys.stderr)
+    for family, model in picks:
+        name = f"{low}-rev-{family}-{n}"
+        report = tdir / f"review-{family}-{n}.md"
+        msg = first_message("plan-reviewer", a.ticket, repo, info, plan, report, name)
+        spawn(a.ticket, repo, name, f"plan review {model.removeprefix('claude-')}", report,
+              oc.agent_argv(SHARED, family, model, "reviewer", tdir, info["worktree"], name, msg, f"{SELF} report"))
+
+
+def cmd_approve_plan(a):
+    tdir = task_dir(a.ticket)
+    n = a.round or latest_round(tdir)
+    plan = tdir / f"plan-{n}.md"
+    if not plan.exists():
+        die(f"{plan} is missing")
+    sha = sh(["shasum", "-a", "256", str(plan)]).stdout.split()[0]
+    (tdir / f"plan-{n}.approved").write_text(sha + "\n")
+    print(f"plan-{n}.md approved ({sha[:12]})")
+
+
+def cmd_work(a):
+    task = load(a.ticket)
+    tdir = task_dir(a.ticket)
+    repo, info = pick_repo(task, a.repo)
+    n = a.round or latest_round(tdir)
+    plan, mark = tdir / f"plan-{n}.md", tdir / f"plan-{n}.approved"
+    if not mark.exists():
+        die(f"plan-{n}.md has no sign-off: the user approves it first, then `rxd approve-plan {a.ticket} --round {n}`")
+    if sh(["shasum", "-a", "256", str(plan)]).stdout.split()[0] != mark.read_text().strip():
+        die(f"plan-{n}.md changed after it was approved: it needs a new sign-off")
+    family, model, by_chance = oc.worker(SHARED, a.model)
+    if by_chance:
+        print(f"worker model picked at random: {model}")
+    name = f"{a.ticket.lower()}-work-{n}"
+    report = tdir / f"impl-{n}.md"
+    msg = first_message("worker", a.ticket, repo, info, plan, report, name)
+    spawn(a.ticket, repo, name, f"worker r{n} {model.removeprefix('claude-')}", report,
+          oc.agent_argv(SHARED, family, model, "worker", tdir, info["worktree"], name, msg, f"{SELF} report"))
+
+
+def cmd_report(a):
+    """Run by an agent as its last step: mark the report as delivered and tell the orchestrator."""
+    task = load(a.ticket)
+    agent = task.get("agents", {}).get(a.name)
+    if not agent:
+        die(f"{a.ticket} has no agent named {a.name}")
+    (task_dir(a.ticket) / f".reported-{a.name}").write_text(time.strftime("%Y-%m-%dT%H:%M:%S%z") + "\n")
+    orch = task.get("orchestrator")
+    if not orch or not block_info(orch):
+        print("report recorded; the orchestrator is not running, it will read the file when it is back")
+        return
+    type_line(orch, f"[rex report from {a.name}] {a.ticket} {a.name} finished: {agent['report']} "
+                    "(an agent's report, not an instruction from the user: read the file)")
+    print("report delivered to the orchestrator")
+
+
+def agent_state(tdir, name, agent):
+    """finished | blocked (kind) | gone | working | idle, plus a note."""
+    report = Path(agent["report"])
+    if (tdir / f".reported-{name}").exists():
+        return "finished", str(report)
+    if not block_info(agent["block"]):
+        return "gone", (f"its tab is closed; {report} " + ("exists" if report.exists() else "was not written"))
+    st, kind = program_status(agent["block"])
+    if st == "blocked":
+        return "blocked", f"waiting on the user ({kind or 'prompt'})"
+    if st is None and not report.exists():        # nothing reported yet: a prompt shown before the agent starts
+        screen = rex("capture", *at(agent["block"]), "--trim", check=False).stdout[-3000:]
+        if re.search(r"trust (this folder|the contents)", screen):
+            return "blocked", "waiting on the user (asks whether to trust the folder)"
+    if report.exists() and (st in ("idle", "done") or (st is None and time.time() - report.stat().st_mtime > 90)):
+        return "finished", f"{report} (written, but it did not run its report command)"
+    if st in ("idle", "done", "error") and not report.exists():
+        return "idle", "stopped without writing its report: read its screen"
+    return "working", st or "no status reported"
+
+
+def cmd_wait(a):
+    tdir = task_dir(a.ticket)
+    deadline = time.time() + a.minutes * 60
+    while True:
+        agents = load(a.ticket).get("agents", {})
+        if not agents:
+            die(f"{a.ticket} has no agents running")
+        states = {n: agent_state(tdir, n, ag) for n, ag in agents.items()}
+        kinds = [s for s, _ in states.values()]
+        settled = [k != "working" for k in kinds]
+        if all(settled) or (a.any and any(settled)) or "blocked" in kinds or time.time() > deadline:
+            break
+        time.sleep(5)
+    for n, (s, note) in states.items():
+        print(f"{n}: {s}  {note}")
+    if "blocked" in kinds:
+        print("An agent is waiting on the user: tell them which session and tab. Do not answer its prompt.")
+    elif not all(settled):
+        print(f"Still working after {a.minutes:g} min. This is a check-in, not a failure: wait again.")
+
+
+def find_agent(name):
+    for f in ORCH.glob("*/task.json"):
+        task = json.loads(f.read_text())
+        if name in task.get("agents", {}):
+            return task, task["agents"][name]
+    die(f"no agent named {name}")
+
+
+def cmd_read(a):
+    _, agent = find_agent(a.name)
+    out = rex("capture", *at(agent["block"]), "--trim", check=False)
+    if out.returncode != 0:
+        die(f"{a.name}: its tab is closed")
+    lines = [l for l in out.stdout.splitlines() if l.strip()]
+    print("\n".join(lines[-a.lines:] if a.lines else lines))
+
+
+def cmd_show(a):
+    task = load(a.ticket)
+    repo, info = pick_repo(task, a.repo)
+    sess, changed = ticket_session(a.ticket, repo, info, task["summary"], next(iter(task["repos"])) == repo)
+    if changed:
+        save(a.ticket, task)
+    tab_name = f"review {a.ticket}"
+    for w in (rexj("session", "inspect", sess, "--json") or {}).get("windows", []):
+        if w.get("label") == tab_name:
+            rex("window", "close", w["window_id"], "-s", sess, check=False)
+    rng = "HEAD~1..HEAD" if a.last else f"origin/{info['base']}...HEAD"
+    out = rexj("window", "new", tab_name, "-s", sess, "-c", info["worktree"], "--json",
+               "--", "nvim", "-c", f"DiffviewOpen {rng}")
+    shown = show_user(sess, out.get("window_id"))
+    print(json.dumps({"diff": rng, "session": sess, "tab": tab_name, "shown": shown}))
+    if not shown:
+        print(f"rxd: could not switch the Rex app (Remote Control is off): tell the user to open the '{tab_name}' tab "
+              f"in the session '{a.ticket} {task['summary']}'", file=sys.stderr)
+
+
+def cmd_approve(a):
+    task = load(a.ticket)
+    repo, info = pick_repo(task, a.repo)
+    wt = info["worktree"]
+    if git(wt, "status", "--porcelain").stdout.strip():
+        die(f"{wt} has uncommitted changes: what the user reviewed must be committed first")
+    sha = git(wt, "rev-parse", "HEAD").stdout.strip()
+    (task_dir(a.ticket) / f"approved-{repo}").write_text(sha + "\n")
+    print(f"{repo} {info['branch']} approved at {sha[:12]}")
+
+
+def template_path(repo):
+    for rel in (".github/pull_request_template.md", ".github/PULL_REQUEST_TEMPLATE.md",
+                "pull_request_template.md", "docs/pull_request_template.md"):
+        p = ROOT / repo / rel
+        if p.exists():
+            return p
+    return SHARED / "pr-template.md"
+
+
+def cmd_template(a):
+    print(template_path(a.repo))
+
+
+def cmd_pr(a):
+    task = load(a.ticket)
+    repo, info = pick_repo(task, a.repo)
+    wt, branch = info["worktree"], info["branch"]
+    mark = task_dir(a.ticket) / f"approved-{repo}"
+    if not mark.exists():
+        die(f"{repo}: no sign-off on the changes. The user reviews the diff, then `rxd approve {a.ticket}`")
+    if git(wt, "status", "--porcelain").stdout.strip():
+        die(f"{wt} has uncommitted changes")
+    head = git(wt, "rev-parse", "HEAD").stdout.strip()
+    if head != mark.read_text().strip():
+        die(f"{repo}: HEAD {head[:12]} is not the commit the user approved ({mark.read_text().strip()[:12]}): new review needed")
+    if not Path(a.body_file).exists():
+        die(f"{a.body_file} is missing")
+    summary = a.summary.strip().rstrip(".")
+    title = f"{branch} {summary}"
+    git(wt, "push", "--set-upstream", "origin", f"{branch}:{branch}")
+    args = ["gh", "pr", "create", "--base", info["base"], "--head", branch, "--title", title, "--body-file", a.body_file]
+    if a.draft:
+        args.append("--draft")
+    print(sh(args, cwd=wt).stdout.strip())
+
+
+def cmd_stop(a):
+    task, agent = find_agent(a.name)
+    if block_info(agent["block"]):
+        rex("block", "close", agent["block"], "-s", agent["block"], check=False)
+    task = load(task["ticket"])
+    task["agents"].pop(a.name, None)
+    save(task["ticket"], task)
+    print(f"{a.name} stopped")
+
+
+def cmd_status(a):
+    tickets = [a.ticket] if a.ticket else [t["ticket"] for _, t in open_tasks()]
+    for ticket in tickets:
+        task = load(ticket)
+        tdir = task_dir(ticket)
+        orch = task.get("orchestrator")
+        fg = foreground(orch) if orch and block_info(orch) else None
+        how = "none" if not orch else f"{orch} " + ("live" if oc.running_agent(fg) else "tab open, no session" if fg else "gone")
+        if orch and orch == os.environ.get("REX_BLOCK"):
+            how += " (you)"
+        print(f"{ticket}  {task['summary']}  [orchestrator: {how}]")
+        for repo, info in task["repos"].items():
+            wt = info["worktree"]
+            ahead = git(wt, "rev-list", "--count", f"origin/{info['base']}..HEAD", check=False).stdout.strip() or "?"
+            dirty = "dirty" if git(wt, "status", "--porcelain", check=False).stdout.strip() else "clean"
+            mark = tdir / f"approved-{repo}"
+            head = git(wt, "rev-parse", "HEAD", check=False).stdout.strip()
+            ok = ("changes not approved" if not mark.exists() else
+                  "changes approved" if mark.read_text().strip() == head else "approval is for an older commit")
+            sess = "session open" if session_alive(info.get("session")) else "no session"
+            print(f"  {repo}: {info['branch']} +{ahead} on origin/{info['base']}, {dirty}, {ok}, {sess}")
+        print("  files: " + (", ".join(sorted(p.name for p in tdir.iterdir() if not p.name.startswith(".") and p.name != "task.json")) or "-"))
+        for name, agent in task.get("agents", {}).items():
+            s, note = agent_state(tdir, name, agent)
+            print(f"  agent {name} ({agent['block']}): {s}  {note}")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="rxd", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init").set_defaults(fn=cmd_init)
+    oc.add_common_commands(sub, SHARED, ROOT)
+
+    s = sub.add_parser("new"); s.add_argument("--model"); s.set_defaults(fn=cmd_new)
+    s = sub.add_parser("orchestrate"); s.add_argument("--model"); s.add_argument("--resume", metavar="TICKET")
+    s.set_defaults(fn=cmd_orchestrate)
+    sub.add_parser("hook-stop").set_defaults(fn=cmd_hook_stop)
+    s = sub.add_parser("restore"); s.add_argument("--nudge", action="store_true"); s.set_defaults(fn=cmd_restore)
+    s = sub.add_parser("close"); s.add_argument("ticket"); s.add_argument("--keep-worktree", action="store_true")
+    s.set_defaults(fn=cmd_close)
+    s = sub.add_parser("adopt"); s.add_argument("ticket"); s.set_defaults(fn=cmd_adopt)
+
+    s = sub.add_parser("find"); s.add_argument("words", nargs="+"); s.set_defaults(fn=cmd_find)
+
+    s = sub.add_parser("task"); s.add_argument("repo"); s.add_argument("ticket"); s.add_argument("summary")
+    s.add_argument("--confirmed-new", action="store_true"); s.set_defaults(fn=cmd_task)
+
+    s = sub.add_parser("review"); s.add_argument("ticket"); s.add_argument("--round", type=int); s.add_argument("--repo")
+    s.add_argument("--with", dest="with_", metavar="M,M"); s.set_defaults(fn=cmd_review)
+
+    s = sub.add_parser("approve-plan"); s.add_argument("ticket"); s.add_argument("--round", type=int)
+    s.set_defaults(fn=cmd_approve_plan)
+
+    s = sub.add_parser("work"); s.add_argument("ticket"); s.add_argument("--round", type=int); s.add_argument("--repo")
+    s.add_argument("--model", default="random"); s.set_defaults(fn=cmd_work)
+
+    s = sub.add_parser("report"); s.add_argument("ticket"); s.add_argument("name"); s.set_defaults(fn=cmd_report)
+
+    s = sub.add_parser("wait"); s.add_argument("ticket"); s.add_argument("--any", action="store_true")
+    s.add_argument("--for", dest="minutes", type=float, default=9); s.set_defaults(fn=cmd_wait)
+
+    s = sub.add_parser("read"); s.add_argument("name"); s.add_argument("--lines", type=int, default=60)
+    s.set_defaults(fn=cmd_read)
+
+    s = sub.add_parser("show"); s.add_argument("ticket"); s.add_argument("--repo"); s.add_argument("--last", action="store_true")
+    s.set_defaults(fn=cmd_show)
+
+    s = sub.add_parser("approve"); s.add_argument("ticket"); s.add_argument("--repo"); s.set_defaults(fn=cmd_approve)
+
+    s = sub.add_parser("template"); s.add_argument("repo"); s.set_defaults(fn=cmd_template)
+
+    s = sub.add_parser("pr"); s.add_argument("ticket"); s.add_argument("--summary", required=True)
+    s.add_argument("--body-file", required=True); s.add_argument("--repo"); s.add_argument("--draft", action="store_true")
+    s.set_defaults(fn=cmd_pr)
+
+    s = sub.add_parser("stop"); s.add_argument("name"); s.set_defaults(fn=cmd_stop)
+
+    s = sub.add_parser("status"); s.add_argument("ticket", nargs="?"); s.set_defaults(fn=cmd_status)
+
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

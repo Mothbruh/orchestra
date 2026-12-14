@@ -1,0 +1,658 @@
+#!/usr/bin/env python3
+"""hrd: Herdr orchestration helper (`rxd` is the same for Rex).
+
+One Linear ticket = one orchestrator session (a tab in the Repos space), one branch
+named exactly after the ticket (ENG-1234), one worktree per repo it touches, one
+Herdr space per worktree. The general window in the Repos space is not tied to a ticket.
+
+  hrd init                                   make the repo spaces; record this window as the general one
+  hrd models [--refresh] [--json]            which CLIs are installed and signed in, and the model each tier uses
+  hrd new [--model M]                        open a new ticket orchestrator tab in the Repos space
+                                             (M: a family, an alias, a model id or family:model; see `hrd models`)
+  hrd adopt <TICKET>                         make this session the orchestrator of an existing ticket
+  hrd restore                                after a reboot or restart: bring back every open ticket's orchestrator
+  hrd close <TICKET> [--keep-worktree]       the ticket is finished: stop its agents, close its space, remove its worktree
+  hrd task <repo> <TICKET> "<summary>"       worktree + upstream + space + task folder
+  hrd review <TICKET> [--round N] [--repo R] [--with M,M]      one reviewer per vendor; --with names them
+  hrd approve-plan <TICKET> [--round N]      record the user's sign-off on plan-N.md
+  hrd work <TICKET> [--round N] [--repo R] [--model random|M]
+  hrd show <TICKET> [--repo R] [--last]      nvim diff of the branch, shown to the user
+  hrd approve <TICKET> [--repo R]            record the user's sign-off on the current HEAD
+  hrd template <repo>                        path of the PR description template to fill
+  hrd pr <TICKET> --summary "<one sentence>" --body-file F [--repo R] [--draft]
+  hrd stop <name>                            end a reviewer or worker and remove it
+  hrd status [TICKET]
+  hrd find <words...>                        open Linear tickets that match (needs a Linear API key)
+  hrd ticket-new <TEAM> "<title>" [--description-file F]   hrd ticket-state <TICKET> started|review
+  hrd ticket-link <TICKET> <url> [--title T]               for agents without Linear tools of their own
+
+`approve-plan`, `approve` and `pr` are run only after the user said so in this session.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import orchestra_common as oc
+
+ROOT = oc.root("HRD_REPOS_ROOT")
+ORCH = ROOT / ".orchestra"
+HERDR = ORCH / "herdr"
+WORKTREES = ROOT / ".worktrees"
+REPOS = oc.repos(ROOT)
+SELF = oc.helper_path(ROOT, "hrd")
+TICKET_RE = re.compile(r"^[A-Z][A-Z0-9]*-[0-9]+$")
+
+STATE = HERDR / "state.json"
+
+
+def die(msg):
+    print(f"hrd: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def sh(args, cwd=None, check=True):
+    r = subprocess.run(args, cwd=cwd, text=True, capture_output=True)
+    if check and r.returncode != 0:
+        die(f"{' '.join(shlex.quote(str(a)) for a in args)}\n{r.stderr.strip() or r.stdout.strip()}")
+    return r
+
+
+def git(repo_dir, *args, check=True):
+    return sh(["git", "-C", str(repo_dir), *args], check=check)
+
+
+def app(command, **kw):
+    r = sh(["herdr-app", "do", command, json.dumps(kw)])
+    return json.loads(r.stdout or "{}")
+
+
+def spaces():
+    return json.loads(sh(["herdr-app", "ls"]).stdout)["spaces"]
+
+
+def space_for(folder):
+    for s in spaces():
+        if s.get("machine") is None and s.get("folder") == str(folder):
+            return s["id"]
+    return None
+
+
+def ensure_space(folder, name):
+    sp = space_for(folder)
+    if sp:
+        return sp, False
+    return app("space.new", name=name, folder=str(folder), tab="shell", focus=False)["space"], True
+
+
+def tab_of(terminal):
+    for _ in range(20):
+        for s in spaces():
+            for t in s["tabs"]:
+                if any(x["terminal"] == terminal for x in t["terminals"]):
+                    return s["id"], t["id"]
+        time.sleep(0.25)
+    return None, None
+
+
+def task_dir(ticket):
+    if not TICKET_RE.match(ticket):
+        die(f"'{ticket}' is not a Linear ticket id (expected e.g. ENG-1234)")
+    return ORCH / ticket
+
+
+def load(ticket):
+    f = task_dir(ticket) / "task.json"
+    if not f.exists():
+        die(f"no task for {ticket}; run `hrd task <repo> {ticket} \"<summary>\"` first")
+    return json.loads(f.read_text())
+
+
+def pick_repo(task, repo):
+    repos = task["repos"]
+    if repo:
+        if repo not in repos:
+            die(f"{task['ticket']} has no worktree in {repo} (has: {', '.join(repos)})")
+        return repo, repos[repo]
+    if len(repos) != 1:
+        die(f"{task['ticket']} spans {', '.join(repos)}; pass --repo")
+    return next(iter(repos.items()))
+
+
+def base_branch(repo_dir):
+    r = git(repo_dir, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+    if r.returncode != 0:
+        die(f"{repo_dir.name}: origin/HEAD is not set; run `git -C {repo_dir} remote set-head origin -a`")
+    return r.stdout.strip().split("/", 1)[1]
+
+
+def orchestrator():
+    t = os.environ.get("HC_TERMINAL_ID")
+    if not t:
+        die("HC_TERMINAL_ID is not set: run hrd from the orchestrator's Herdr terminal")
+    return t
+
+
+def latest_round(tdir):
+    n = [int(m.group(1)) for p in tdir.glob("plan-*.md") if (m := re.fullmatch(r"plan-(\d+)\.md", p.name))]
+    if not n:
+        die(f"no plan-N.md in {tdir}")
+    return max(n)
+
+
+def state():
+    return json.loads(STATE.read_text()) if STATE.exists() else {}
+
+
+def claim(ticket, summary, tdir):
+    """Tie the calling session to a ticket: name and pin its tab, record it in task.json."""
+    me = os.environ.get("HC_TERMINAL_ID")
+    if not me or me == state().get("general_terminal"):
+        return None                                  # the general window never becomes a ticket's orchestrator
+    _, tab = tab_of(me)
+    if tab:
+        app("tab.rename", id=tab, name=f"{ticket} {summary}"[:60])
+    app("terminal.pin", terminal=me, pinned=True)
+    f = tdir / "task.json"
+    task = json.loads(f.read_text())
+    task["orchestrator"] = me
+    oc.record_orchestrator(task)
+    task.pop("closed", None)
+    task.pop("claude_session", None)             # a new session; its Stop hook records its own id
+    f.write_text(json.dumps(task, indent=2) + "\n")
+    return me
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_init(a):
+    for repo in REPOS:
+        d = ROOT / repo
+        if not (d / ".git").exists():
+            print(f"skip  {repo}: not a git checkout")
+            continue
+        sp, made = ensure_space(d, repo)
+        print(f"{'new ' if made else 'have'}  {repo}  {sp}")
+    me = orchestrator()
+    home, _ = tab_of(me)
+    app("terminal.pin", terminal=me, pinned=True)
+    STATE.write_text(json.dumps({"home_space": home, "general_terminal": me}, indent=2) + "\n")
+    print(f"general window {me} in space {home} (pinned)")
+    palette_entries(home)
+
+
+NEW_TICKET_VIEW = """// Holds the "New ticket orchestrator" command-palette entries (see mod.json, written by `hrd init`).
+// It has no panel of its own; this empty view exists because every mod needs one.
+import { View, div } from "gpui-kit";
+
+export default class NewTicket extends View {
+  render() {
+    return div();
+  }
+}
+"""
+
+
+def palette_entries(home):
+    """Herdr command-palette entries (a new orchestrator per available vendor, and restore) and Cmd+Shift+N.
+    Both carry this machine's Repos space id and repos folder, so they are written here, not shipped."""
+    app_home = Path(os.environ.get("HERDR_APP_HOME") or Path.home() / ".config" / "herdr-app")
+    mods = app_home / "mods"
+    if not mods.is_dir():
+        return
+    dst = mods / "new-ticket"
+    dst.mkdir(exist_ok=True)
+    if not (dst / "main.js").exists():
+        (dst / "main.js").write_text(NEW_TICKET_VIEW)
+
+    def args(name, extra):
+        return {"space": home, "name": name, "folder": str(ROOT), "argv": [SELF, *extra]}
+
+    def entry(title, name, extra, words):
+        return {"title": title, "command": "tab.new", "group": "Tickets", "words": words, "args": args(name, extra)}
+    av = oc.available(HERDR)
+    palette = [entry("New ticket orchestrator", "new task", ["orchestrate"], "task linear hrd orchestrator new")]
+    for fam, v in av.items():
+        if v["ok"] and v["tiers"].get("orchestrator"):
+            palette.append(entry(f"New ticket orchestrator: {v['tiers']['orchestrator']}", "new task",
+                                 ["orchestrate", "--model", fam], f"task linear hrd orchestrator new {fam}"))
+    palette.append(entry("Restore ticket orchestrators", "restore", ["restore"], "restart reboot resume hrd restore"))
+    (dst / "mod.json").write_text(json.dumps({"place": "none", "palette": palette}, indent=2) + "\n")
+    print(f"palette entries written to {dst} (the first one uses this machine's default orchestrator)")
+    # Cmd+Shift+N: only when the key is free or already ours, since it is the user's file.
+    keys = app_home / "keys.json"
+    try:
+        k = json.loads(keys.read_text())
+    except (OSError, ValueError):
+        return
+    g = k.setdefault("global", {})
+    want = {"command": "tab.new", "args": args("new task", ["orchestrate"])}
+    old = g.get("cmd-shift-n")
+    ours = isinstance(old, dict) and old.get("command") == "tab.new" and "orchestrate" in (old.get("args", {}).get("argv") or [])
+    if old == want:
+        return
+    if old is None or ours:
+        g["cmd-shift-n"] = want
+        keys.write_text(json.dumps(k, indent=2) + "\n")
+        print("Cmd+Shift+N opens a new ticket orchestrator (keys.json)")
+    else:
+        print(f"Cmd+Shift+N is already bound to something else in {keys}: left alone")
+
+
+def cmd_new(a):
+    home = state().get("home_space")
+    if not home or not any(s["id"] == home for s in spaces()):
+        die("the Repos space is not recorded or is gone: run `hrd init` from the general window")
+    argv = [SELF, "orchestrate"] + (["--model", a.model] if a.model else [])
+    print(json.dumps(app("tab.new", space=home, name="new task", folder=str(ROOT), argv=argv, focus=True)))
+
+
+def orchestrator_settings():
+    """Every ticket orchestrator runs with a Stop hook that records its session and keeps notes.md current."""
+    f = HERDR / "orchestrator-settings.json"
+    env = f"HRD_REPOS_ROOT={shlex.quote(str(ROOT))} " if "HRD_REPOS_ROOT" in os.environ else ""
+    cmd = f"{env}python3 {shlex.quote(SELF)} hook-stop"
+    f.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": cmd}]}]}}, indent=2) + "\n")
+    return str(f)
+
+
+def cmd_orchestrate(a):
+    task = load(a.resume) if a.resume else {}
+    oc.orchestrate("Herdr", HERDR, ROOT, SELF, a.model, a.resume, task, orchestrator_settings())
+
+
+def my_ticket():
+    me = os.environ.get("HC_TERMINAL_ID")
+    for f in ORCH.glob("*/task.json"):
+        task = json.loads(f.read_text())
+        if me and task.get("orchestrator") == me and not task.get("closed") and task.get("mux") != "rex":
+            return f, task
+    return None, None
+
+
+def cmd_hook_stop(a):
+    """Claude Code Stop hook for ticket orchestrators. Exit 2 sends the message back to the session."""
+    try:
+        call = json.load(sys.stdin)
+    except Exception:
+        call = {}
+    f, task = my_ticket()
+    if not f:
+        return                                   # no ticket claimed yet
+    sid = call.get("session_id")
+    if sid and task.get("claude_session") != sid:
+        task["claude_session"] = sid
+        f.write_text(json.dumps(task, indent=2) + "\n")
+    if call.get("stop_hook_active"):
+        return                                   # already reminded once this turn
+    tdir = f.parent
+    notes = tdir / "notes.md"
+    newer = [p.name for p in tdir.iterdir()
+             if p.is_file() and p.name not in ("notes.md", "task.json") and not p.name.startswith(".")
+             and (not notes.exists() or p.stat().st_mtime > notes.stat().st_mtime)]
+    if newer:
+        print(f"Before you stop: {notes} is older than {', '.join(sorted(newer))}. Update its Decisions and State "
+              "sections now (what the user decided, what is running, what you are waiting on, the next step), "
+              "so this ticket can be picked up after a restart. Then finish your reply.", file=sys.stderr)
+        sys.exit(2)
+
+
+def terminal_info(t):
+    r = sh(["hc", "get", t, "--json"], check=False)
+    return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+
+
+def cmd_restore(a):
+    home = state().get("home_space")
+    hrd = shlex.quote(SELF)
+    env = f"HRD_REPOS_ROOT={shlex.quote(str(ROOT))} " if "HRD_REPOS_ROOT" in os.environ else ""
+    for f in sorted(ORCH.glob("*/task.json")):
+        task = json.loads(f.read_text())
+        ticket = task["ticket"]
+        if task.get("closed") or task.get("mux") == "rex":      # Rex tickets belong to rxd
+            continue
+        t = task.get("orchestrator")
+        info = terminal_info(t) if t else None
+        live = bool(info) and info.get("state") == "live"
+        if live and ((info.get("status") or {}).get("app") == "claude-code"
+                     or oc.running_agent((info.get("foreground") or {}).get("name"))):
+            print(f"{ticket}: orchestrator {t} is running")
+            continue
+        how = "its recorded session" if task.get("claude_session") else "the ticket folder (no session recorded)"
+        if live:        # Herdr brought the tab back as a shell: start the session in it
+            # Sent without our terminal identity: otherwise hc wraps the text in <hc> tags, which a shell cannot run.
+            clean = {k: v for k, v in os.environ.items() if k not in ("HC_TERMINAL_ID", "HC_SCOPE")}
+            r = subprocess.run(["hc", "send", t, f"{env}{hrd} orchestrate --resume {ticket}"],
+                               text=True, capture_output=True, env=clean)
+            if r.returncode != 0:
+                die(f"{ticket}: could not type into {t}: {r.stderr.strip()}")
+            print(f"{ticket}: restarted the orchestrator in {t} from {how}")
+        else:
+            if not home or not any(s["id"] == home for s in spaces()):
+                die("the Repos space is not recorded or is gone: run `hrd init` from the general window")
+            out = app("tab.new", space=home, name=f"{ticket} {task['summary']}"[:60], folder=str(ROOT),
+                      argv=[SELF, "orchestrate", "--resume", ticket], focus=False)
+            print(f"{ticket}: new orchestrator tab {out.get('terminal')} from {how}")
+
+
+def cmd_close(a):
+    """The user said the ticket is finished: stop its agents, close its spaces, remove its worktrees, keep its folder."""
+    f = task_dir(a.ticket) / "task.json"
+    task = load(a.ticket)
+    low = a.ticket.lower()
+    live = json.loads(sh(["hc", "ls", "--json"], check=False).stdout or "{}").get("terminals", [])
+    for t in live:
+        name = t.get("name") or t.get("address") or ""
+        if re.fullmatch(re.escape(low) + r"-(rev-[a-z0-9]+|work)-\d+", name):
+            sh(["hc", "kill", name], check=False)
+            sh(["hc", "rm", name], check=False)
+            print(f"  agent {name} stopped")
+    for repo, info in task["repos"].items():
+        sp = space_for(info["worktree"])
+        if sp:
+            r = sh(["herdr-app", "do", "space.close", json.dumps({"id": sp})], check=False)
+            print(f"  {repo}: space closed" if r.returncode == 0 else f"  {repo}: could not close its space, close it by hand")
+        if not a.keep_worktree:
+            print(f"  {repo}: " + oc.remove_worktree(ROOT / repo, info["worktree"]))
+    task["closed"] = True
+    f.write_text(json.dumps(task, indent=2) + "\n")
+    print(f"{a.ticket} closed. Its folder {task_dir(a.ticket)} is kept; the orchestrator's own tab is the user's to close.")
+
+
+def cmd_adopt(a):
+    task = load(a.ticket)
+    me = claim(a.ticket, task["summary"], task_dir(a.ticket))
+    if not me:
+        die("run `hrd adopt` from a ticket orchestrator's terminal, not from the general window")
+    print(f"{me} now orchestrates {a.ticket}. Read {task_dir(a.ticket)}/notes.md and the files next to it before acting.")
+
+
+def cmd_task(a):
+    if a.repo not in REPOS:
+        die(f"unknown repo '{a.repo}' (one of: {', '.join(REPOS)})")
+    tdir = task_dir(a.ticket)
+    repo_dir = ROOT / a.repo
+    base = base_branch(repo_dir)
+    oc.trust_note(HERDR, repo_dir)
+    wt = WORKTREES / a.repo / a.ticket
+    branch = a.ticket
+
+    git(repo_dir, "fetch", "--quiet", "origin", base)
+    existing = [l[9:] for l in git(repo_dir, "worktree", "list", "--porcelain").stdout.splitlines()
+                if l.startswith("worktree ")]
+    if str(wt) not in existing:
+        if wt.exists():
+            die(f"{wt} exists but is not a worktree of {a.repo}")
+        has_local = git(repo_dir, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0
+        has_remote = git(repo_dir, "ls-remote", "--exit-code", "--heads", "origin", branch, check=False).returncode == 0
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        if has_local:
+            git(repo_dir, "worktree", "add", str(wt), branch)
+        elif has_remote:
+            git(repo_dir, "fetch", "--quiet", "origin", f"{branch}:refs/remotes/origin/{branch}")
+            git(repo_dir, "worktree", "add", "--no-track", "-b", branch, str(wt), f"origin/{branch}")
+        else:
+            git(repo_dir, "worktree", "add", "--no-track", "-b", branch, str(wt), f"origin/{base}")
+    # The branch tracks origin/<same name> and nothing else. Set without pushing.
+    git(wt, "config", f"branch.{branch}.remote", "origin")
+    git(wt, "config", f"branch.{branch}.merge", f"refs/heads/{branch}")
+
+    ensure_space(repo_dir, a.repo)                       # the repo's own space, so the worktree nests under it
+    sp, _ = ensure_space(wt, f"{a.ticket} {a.summary}")
+
+    tdir.mkdir(parents=True, exist_ok=True)
+    f = tdir / "task.json"
+    task = json.loads(f.read_text()) if f.exists() else {"ticket": a.ticket, "summary": a.summary, "repos": {}}
+    task["summary"] = a.summary
+    task["repos"][a.repo] = {"worktree": str(wt), "base": base, "branch": branch}
+    f.write_text(json.dumps(task, indent=2) + "\n")
+    notes = tdir / "notes.md"
+    if not notes.exists():
+        notes.write_text(f"# {a.ticket} {a.summary}\n\nOrchestrator handoff notes. Keep current: decisions the user made, "
+                         "what is running, what you are waiting on, what comes next.\n\n## Decisions\n\n## State\n")
+    claim(a.ticket, a.summary, tdir)
+    print(json.dumps({"ticket": a.ticket, "repo": a.repo, "branch": branch, "upstream": f"origin/{branch}",
+                      "base": base, "worktree": str(wt), "space": sp, "task_dir": str(tdir)}, indent=2))
+
+
+def spawn(name, tab_name, wt, argv):
+    sp = space_for(wt)
+    if not sp:
+        die(f"no Herdr space for {wt}; run `hrd task` again")
+    if not re.fullmatch(r"[a-z0-9_-]{1,32}", name):
+        die(f"agent name '{name}' is too long or has invalid characters")
+    r = sh(["hc", "run", "--bg", "--json", "--outlive-parent", "--name", name, "--cwd", str(wt),
+            "--label", f"herdr.space={sp}", "--", *argv])
+    t = json.loads(r.stdout)["address"]
+    _, tab = tab_of(t)
+    if tab:
+        app("tab.rename", id=tab, name=tab_name)
+    print(f"terminal={t} name={name} tab={tab_name!r}")
+
+
+def first_message(role, ticket, repo, info, plan, report, name):
+    return (f"You are a Herdr {role} for {ticket} in {repo} (branch {info['branch']}, base origin/{info['base']}). "
+            f"Read {HERDR / 'roles' / (role + '.md')} and follow it exactly. "
+            f"Plan: {plan}. Write your full answer to {report}. "
+            f"Then, as your very last step, run: hc send {orchestrator()} \"{ticket} {name} finished: {report}\"")
+
+
+def cmd_review(a):
+    task = load(a.ticket)
+    tdir = task_dir(a.ticket)
+    repo, info = pick_repo(task, a.repo)
+    n = a.round or latest_round(tdir)
+    plan = tdir / f"plan-{n}.md"
+    if not plan.exists():
+        die(f"{plan} is missing: write the first-round plan with the user before review")
+    low = a.ticket.lower()
+    picks = oc.reviewers(HERDR, a.with_.split(",") if a.with_ else None)
+    if len({f for f, _ in picks}) < 2:
+        print("hrd: only one vendor is reviewing this plan, so the review is not cross-vendor: tell the user "
+              "(`hrd models` shows what is available)", file=sys.stderr)
+    for family, model in picks:
+        name = f"{low}-rev-{family}-{n}"
+        msg = first_message("plan-reviewer", a.ticket, repo, info, plan, tdir / f"review-{family}-{n}.md", name)
+        spawn(name, f"plan review {model.removeprefix('claude-')}", info["worktree"],
+              oc.agent_argv(HERDR, family, model, "reviewer", tdir, info["worktree"], name, msg, "hc send"))
+
+
+def cmd_approve_plan(a):
+    tdir = task_dir(a.ticket)
+    n = a.round or latest_round(tdir)
+    plan = tdir / f"plan-{n}.md"
+    if not plan.exists():
+        die(f"{plan} is missing")
+    sha = sh(["shasum", "-a", "256", str(plan)]).stdout.split()[0]
+    (tdir / f"plan-{n}.approved").write_text(sha + "\n")
+    print(f"plan-{n}.md approved ({sha[:12]})")
+
+
+def cmd_work(a):
+    task = load(a.ticket)
+    tdir = task_dir(a.ticket)
+    repo, info = pick_repo(task, a.repo)
+    n = a.round or latest_round(tdir)
+    plan, mark = tdir / f"plan-{n}.md", tdir / f"plan-{n}.approved"
+    if not mark.exists():
+        die(f"plan-{n}.md has no sign-off: the user approves it first, then `hrd approve-plan {a.ticket} --round {n}`")
+    if sh(["shasum", "-a", "256", str(plan)]).stdout.split()[0] != mark.read_text().strip():
+        die(f"plan-{n}.md changed after it was approved: it needs a new sign-off")
+    family, model, by_chance = oc.worker(HERDR, a.model)
+    if by_chance:
+        print(f"worker model picked at random: {model}")
+    name = f"{a.ticket.lower()}-work-{n}"
+    msg = first_message("worker", a.ticket, repo, info, plan, tdir / f"impl-{n}.md", name)
+    spawn(name, f"worker r{n} {model.removeprefix('claude-')}", info["worktree"],
+          oc.agent_argv(HERDR, family, model, "worker", tdir, info["worktree"], name, msg, "hc send"))
+
+
+def cmd_show(a):
+    task = load(a.ticket)
+    repo, info = pick_repo(task, a.repo)
+    wt = info["worktree"]
+    sp = space_for(wt)
+    if not sp:
+        die(f"no Herdr space for {wt}")
+    tab_name = f"review {a.ticket}"
+    for s in spaces():
+        if s["id"] == sp:
+            for t in s["tabs"]:
+                if t["name"] == tab_name:
+                    app("tab.close", id=t["id"], confirmed=True)
+    rng = "HEAD~1..HEAD" if a.last else f"origin/{info['base']}...HEAD"
+    out = app("tab.new", space=sp, name=tab_name, folder=wt, argv=["nvim", "-c", f"DiffviewOpen {rng}"], focus=True)
+    print(json.dumps({"diff": rng, **out}))
+
+
+def cmd_approve(a):
+    task = load(a.ticket)
+    repo, info = pick_repo(task, a.repo)
+    wt = info["worktree"]
+    if git(wt, "status", "--porcelain").stdout.strip():
+        die(f"{wt} has uncommitted changes: what the user reviewed must be committed first")
+    sha = git(wt, "rev-parse", "HEAD").stdout.strip()
+    (task_dir(a.ticket) / f"approved-{repo}").write_text(sha + "\n")
+    print(f"{repo} {info['branch']} approved at {sha[:12]}")
+
+
+def template_path(repo):
+    for rel in (".github/pull_request_template.md", ".github/PULL_REQUEST_TEMPLATE.md",
+                "pull_request_template.md", "docs/pull_request_template.md"):
+        p = ROOT / repo / rel
+        if p.exists():
+            return p
+    return HERDR / "pr-template.md"
+
+
+def cmd_template(a):
+    print(template_path(a.repo))
+
+
+def cmd_pr(a):
+    task = load(a.ticket)
+    repo, info = pick_repo(task, a.repo)
+    wt, branch = info["worktree"], info["branch"]
+    mark = task_dir(a.ticket) / f"approved-{repo}"
+    if not mark.exists():
+        die(f"{repo}: no sign-off on the changes. The user reviews the diff, then `hrd approve {a.ticket}`")
+    if git(wt, "status", "--porcelain").stdout.strip():
+        die(f"{wt} has uncommitted changes")
+    head = git(wt, "rev-parse", "HEAD").stdout.strip()
+    if head != mark.read_text().strip():
+        die(f"{repo}: HEAD {head[:12]} is not the commit the user approved ({mark.read_text().strip()[:12]}): new review needed")
+    if not Path(a.body_file).exists():
+        die(f"{a.body_file} is missing")
+    summary = a.summary.strip().rstrip(".")
+    title = f"{branch} {summary}"
+    git(wt, "push", "--set-upstream", "origin", f"{branch}:{branch}")
+    args = ["gh", "pr", "create", "--base", info["base"], "--head", branch, "--title", title, "--body-file", a.body_file]
+    if a.draft:
+        args.append("--draft")
+    print(sh(args, cwd=wt).stdout.strip())
+
+
+def cmd_stop(a):
+    sh(["hc", "kill", a.name], check=False)
+    r = sh(["hc", "rm", a.name], check=False)
+    print(r.stdout.strip() or r.stderr.strip())
+
+
+def cmd_find(a):
+    matches = oc.open_matches(" ".join(a.words))
+    if matches is None:
+        die("could not search Linear: " + oc.NO_KEY)
+    if not matches:
+        print("No open Linear ticket matches. Ask the user before creating one.")
+    for m in matches:
+        who = "you" if (m.get("assignee") or {}).get("isMe") else (m.get("assignee") or {}).get("name") or "unassigned"
+        here = "task folder here" if (ORCH / m["identifier"] / "task.json").exists() else "nothing here yet"
+        print(f"{m['identifier']}  [{m['state']['name']}, {who}]  {m['title']}\n    {m['url']}\n    {here}")
+    if matches:
+        print("\nShow these to the user and ask whether the task is one of them before creating a ticket.")
+
+
+def cmd_status(a):
+    tickets = [a.ticket] if a.ticket else sorted(p.parent.name for p in ORCH.glob("*/task.json")
+                                                 if not json.loads(p.read_text()).get("closed")
+                                                 and json.loads(p.read_text()).get("mux") != "rex")
+    live = json.loads(sh(["hc", "ls", "--json"]).stdout)
+    live = live.get("terminals", live) if isinstance(live, dict) else live
+    for ticket in tickets:
+        task = load(ticket)
+        tdir = task_dir(ticket)
+        orch = task.get("orchestrator")
+        alive = any(t.get("address") == orch for t in live)
+        print(f"{ticket}  {task['summary']}  [orchestrator: {orch + (' live' if alive else ' gone') if orch else 'none'}]")
+        for repo, info in task["repos"].items():
+            wt = info["worktree"]
+            ahead = git(wt, "rev-list", "--count", f"origin/{info['base']}..HEAD", check=False).stdout.strip() or "?"
+            dirty = "dirty" if git(wt, "status", "--porcelain", check=False).stdout.strip() else "clean"
+            mark = tdir / f"approved-{repo}"
+            head = git(wt, "rev-parse", "HEAD", check=False).stdout.strip()
+            ok = ("changes not approved" if not mark.exists() else
+                  "changes approved" if mark.read_text().strip() == head else "approval is for an older commit")
+            print(f"  {repo}: {info['branch']} +{ahead} on origin/{info['base']}, {dirty}, {ok}")
+        print("  files: " + (", ".join(sorted(p.name for p in tdir.iterdir() if not p.name.startswith(".") and p.name != "task.json")) or "-"))
+        for t in live:
+            if (t.get("name") or "").startswith(ticket.lower() + "-"):
+                st = (t.get("status") or {}).get("state") if isinstance(t.get("status"), dict) else t.get("status")
+                print(f"  agent {t['name']} ({t['address']}): {st or t.get('state')}")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="hrd", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init").set_defaults(fn=cmd_init)
+    s = sub.add_parser("find"); s.add_argument("words", nargs="+"); s.set_defaults(fn=cmd_find)
+    oc.add_common_commands(sub, HERDR, ROOT)
+
+    s = sub.add_parser("new"); s.add_argument("--model"); s.set_defaults(fn=cmd_new)
+    s = sub.add_parser("orchestrate"); s.add_argument("--model"); s.add_argument("--resume", metavar="TICKET")
+    s.set_defaults(fn=cmd_orchestrate)
+    sub.add_parser("hook-stop").set_defaults(fn=cmd_hook_stop)
+    sub.add_parser("restore").set_defaults(fn=cmd_restore)
+    s = sub.add_parser("close"); s.add_argument("ticket"); s.add_argument("--keep-worktree", action="store_true")
+    s.set_defaults(fn=cmd_close)
+    s = sub.add_parser("adopt"); s.add_argument("ticket"); s.set_defaults(fn=cmd_adopt)
+
+    s = sub.add_parser("task"); s.add_argument("repo"); s.add_argument("ticket"); s.add_argument("summary")
+    s.set_defaults(fn=cmd_task)
+
+    s = sub.add_parser("review"); s.add_argument("ticket"); s.add_argument("--round", type=int); s.add_argument("--repo")
+    s.add_argument("--with", dest="with_", metavar="M,M"); s.set_defaults(fn=cmd_review)
+
+    s = sub.add_parser("approve-plan"); s.add_argument("ticket"); s.add_argument("--round", type=int)
+    s.set_defaults(fn=cmd_approve_plan)
+
+    s = sub.add_parser("work"); s.add_argument("ticket"); s.add_argument("--round", type=int); s.add_argument("--repo")
+    s.add_argument("--model", default="random"); s.set_defaults(fn=cmd_work)
+
+    s = sub.add_parser("show"); s.add_argument("ticket"); s.add_argument("--repo"); s.add_argument("--last", action="store_true")
+    s.set_defaults(fn=cmd_show)
+
+    s = sub.add_parser("approve"); s.add_argument("ticket"); s.add_argument("--repo"); s.set_defaults(fn=cmd_approve)
+
+    s = sub.add_parser("template"); s.add_argument("repo"); s.set_defaults(fn=cmd_template)
+
+    s = sub.add_parser("pr"); s.add_argument("ticket"); s.add_argument("--summary", required=True)
+    s.add_argument("--body-file", required=True); s.add_argument("--repo"); s.add_argument("--draft", action="store_true")
+    s.set_defaults(fn=cmd_pr)
+
+    s = sub.add_parser("stop"); s.add_argument("name"); s.set_defaults(fn=cmd_stop)
+
+    s = sub.add_parser("status"); s.add_argument("ticket", nargs="?"); s.set_defaults(fn=cmd_status)
+
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

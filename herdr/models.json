@@ -1,0 +1,68 @@
+{
+  "_comment": "Each family is one agent CLI. Tiers list model ids, best first: the first one the CLI offers on this machine is used. Families are tried in this order for the default orchestrator and for the two plan reviewers. A copy of this file at ~/.config/orchestra/models.json overrides it.",
+  "reviewers": 2,
+  "worker_random": ["claude", "agy", "codex"],
+  "families": {
+    "claude": {
+      "label": "Claude (Claude Code)",
+      "cli": "claude",
+      "prefixes": ["claude-"],
+      "effort": { "reviewer": "high" },
+      "tiers": {
+        "orchestrator": ["claude-fable-5-2"],
+        "reviewer": ["claude-opus-5-5"],
+        "worker": ["claude-sonnet-5-5"],
+        "mechanical": ["claude-haiku-5-5"]
+      }
+    },
+    "agy": {
+      "label": "Gemini (Antigravity CLI)",
+      "cli": "agy",
+      "prefixes": ["gemini-"],
+      "tiers": {
+        "orchestrator": ["gemini-4-carbon-high"],
+        "reviewer": ["gemini-4-neon-high"],
+        "worker": ["gemini-4-hydrogen-high"],
+        "mechanical": ["gemini-3.8-flash-high"]
+      }
+    },
+    "codex": {
+      "label": "GPT (Codex CLI)",
+      "cli": "codex",
+      "prefixes": ["gpt-"],
+      "effort": { "orchestrator": "high", "reviewer": "high", "worker": "high" },
+      "tiers": {
+        "orchestrator": ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6-astra"],
+        "reviewer": ["gpt-6.3-sol", "gpt-6.2-sol", "gpt-6.1-sol"],
+        "worker": ["gpt-6.3-terra", "gpt-6.2-terra", "gpt-6.1-terra"],
+        "mechanical": ["gpt-6-luna"]
+      }
+    },
+    "local": {
+      "label": "Local models (Codex CLI with Ollama or LM Studio)",
+      "cli": "codex-oss",
+      "prefixes": [],
+      "tiers": {
+        "orchestrator": [],
+        "reviewer": [],
+        "worker": [],
+        "mechanical": []
+      }
+    }
+  },
+  "aliases": {
+    "fable": "claude-fable-5-2",
+    "opus": "claude-opus-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "haiku": "claude-haiku-5-5",
+    "carbon": "gemini-4-carbon-high",
+    "neon": "gemini-4-neon-high",
+    "hydrogen": "gemini-4-hydrogen-high",
+    "flash": "gemini-3.8-flash-high",
+    "astra": "gpt-6.2-astra",
+    "sol": "gpt-6.2-sol",
+    "terra": "gpt-6.1-terra",
+    "luna": "gpt-6-luna"
+  },
+  "mechanical_aliases": ["haiku", "flash", "luna"]
+}
