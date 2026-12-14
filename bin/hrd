@@ -11,7 +11,8 @@ Herdr space per worktree. The general window in the Repos space is not tied to a
                                              (M: a family, an alias, a model id or family:model; see `hrd models`)
   hrd adopt <TICKET>                         make this session the orchestrator of an existing ticket
   hrd restore                                after a reboot or restart: bring back every open ticket's orchestrator
-  hrd close <TICKET> [--keep-worktree]       the ticket is finished: stop its agents, close its space, remove its worktree
+  hrd close <TICKET> [--keep-worktree] [--keep-tab]   the ticket is finished: stop its agents, close its space and
+                                             its orchestrator's tab, remove its worktree (from any terminal)
   hrd task <repo> <TICKET> "<summary>"       worktree + upstream + space + task folder
   hrd review <TICKET> [--round N] [--repo R] [--with M,M]      one reviewer per vendor; --with names them
   hrd approve-plan <TICKET> [--round N]      record the user's sign-off on plan-N.md
@@ -356,13 +357,19 @@ def cmd_close(a):
     for repo, info in task["repos"].items():
         sp = space_for(info["worktree"])
         if sp:
-            r = sh(["herdr-app", "do", "space.close", json.dumps({"id": sp})], check=False)
+            # Without "confirmed" Herdr asks the person in a dialog and the call fails.
+            r = sh(["herdr-app", "do", "space.close", json.dumps({"id": sp, "confirmed": True})], check=False)
             print(f"  {repo}: space closed" if r.returncode == 0 else f"  {repo}: could not close its space, close it by hand")
         if not a.keep_worktree:
             print(f"  {repo}: " + oc.remove_worktree(ROOT / repo, info["worktree"]))
     task["closed"] = True
     f.write_text(json.dumps(task, indent=2) + "\n")
-    print(f"{a.ticket} closed. Its folder {task_dir(a.ticket)} is kept; the orchestrator's own tab is the user's to close.")
+    orch = task.get("orchestrator")
+    tab = None if a.keep_tab or not orch or orch == state().get("general_terminal") else tab_of(orch)[1]
+    print(f"{a.ticket} closed. Its folder {task_dir(a.ticket)} is kept"
+          + ("; closing the orchestrator's tab now." if tab else "; the orchestrator's tab is left open."), flush=True)
+    if tab:                 # last: when the orchestrator itself runs this, the call ends this very process
+        sh(["herdr-app", "do", "tab.close", json.dumps({"id": tab, "confirmed": True})], check=False)
 
 
 def cmd_adopt(a):
@@ -620,7 +627,7 @@ def main():
     sub.add_parser("hook-stop").set_defaults(fn=cmd_hook_stop)
     sub.add_parser("restore").set_defaults(fn=cmd_restore)
     s = sub.add_parser("close"); s.add_argument("ticket"); s.add_argument("--keep-worktree", action="store_true")
-    s.set_defaults(fn=cmd_close)
+    s.add_argument("--keep-tab", action="store_true"); s.set_defaults(fn=cmd_close)
     s = sub.add_parser("adopt"); s.add_argument("ticket"); s.set_defaults(fn=cmd_adopt)
 
     s = sub.add_parser("task"); s.add_argument("repo"); s.add_argument("ticket"); s.add_argument("summary")

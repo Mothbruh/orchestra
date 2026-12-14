@@ -43,7 +43,8 @@ reports them). It does not install the apps (Herdr, Rex), the agent CLIs or your
 - `~/.config/orchestra/config.json`: your repos folder and model choices.
 - `<repos>/CLAUDE.md` and `<repos>/AGENTS.md`: one marked block that tells an agent started
   in that folder which role it has. Text outside the block is never touched.
-- `~/.claude.json`, only if you say yes to trusting your repos for Claude Code (a backup is kept).
+- `~/.claude.json` and `~/.codex/config.toml`, only if you say yes to trusting your repos for
+  Claude Code and Codex (backups are kept).
 - `~/.config/rex/init.lua` (Rex only, and only if you have none): palette actions and shortcuts.
 - `~/.config/nvim/lua/plugins/diffview.lua` (only for lazy.nvim setups without Diffview).
 
@@ -64,10 +65,11 @@ Anything it would overwrite is kept next to it as `<name>.bak-<date>`.
    Cmd+Shift+N for new ticket orchestrators. That tab is now the
    *general window*: start your agent in it (`claude`, `agy` or `codex`) for questions and
    setup. Answer its "trust this folder" prompt once here.
-2. Claude Code asks "trust this folder" once per repo. The installer offers to answer it for
-   every repo in your folder (default no; `--trust-repos` does it without asking). If you
-   decline, run `claude` once in each repo and accept, or the first Claude reviewer on that
-   repo stops at the prompt.
+2. Claude Code and Codex each ask "trust this folder" once per repo. The installer offers to
+   answer it for every repo in your folder (default no; `--trust-repos` does it without
+   asking). If you decline, run `claude` and `codex` once in each repo and accept, or the
+   first reviewer or worker of that vendor on that repo stops at the prompt. Codex also asks
+   once to review the hooks in `~/.codex/hooks.json` when one is new.
 3. Command palette > **New ticket orchestrator**. A tab opens and asks what the task is.
    That entry picks the vendor at random; there is also one entry per model you can
    orchestrate with.
@@ -78,7 +80,9 @@ Anything it would overwrite is kept next to it as `<name>.bak-<date>`.
    `general` tab: start your agent there.
 2. Option+Cmd+O opens a new ticket orchestrator and asks which model, or Random.
 
-Then answer the orchestrator. The rest of the flow:
+Then answer the orchestrator. When a ticket is finished, `hrd close <TICKET>` (from any terminal, or ask its
+orchestrator) stops its agents, closes its space and its orchestrator's tab and removes the worktree.
+The rest of the flow:
 
 | Step | What happens | What you do |
 |---|---|---|
@@ -145,10 +149,11 @@ leave one out to use every vendor you have. `repos` is optional: without it, eve
 
 ## What is and is not verified
 
-- Claude and Gemini agents in every role, in Herdr: run end to end.
-- **Codex (GPT) and local models: written from the CLI's documented options, not yet run.**
-  Codex agents are limited by Codex's own sandbox rather than permission rules. Expect to
-  adjust `agent_argv` in `bin/orchestra_common.py` the first time you use them.
+- Claude, Gemini and GPT (Codex) agents in every role, in Herdr: run end to end. For Codex the
+  push and pull request step was not run against a real remote.
+- **Local models: written from the CLI's documented options, not yet run.**
+- Codex agents are limited by Codex's own sandbox rather than permission rules. A Codex
+  orchestrator asks you before it runs a command outside that sandbox.
 - A restart brings a Claude orchestrator back in its own conversation. Any other
   orchestrator starts again from the ticket's `notes.md`.
 - The limits on reviewers and workers match command patterns. They catch a misread brief;

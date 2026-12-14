@@ -180,7 +180,9 @@ the result.
 - When the pull request is open, ask the user whether the ticket is finished. Only when they say so, run
   `$H close <TICKET>`: it stops the ticket's remaining agents, closes its session or space and removes its
   worktree (kept if anything in it is uncommitted; `--keep-worktree` keeps it anyway). The branch and `$T`
-  stay. Never run it on your own judgment.
+  stay. Never run it on your own judgment. In Herdr it also closes your own tab, which ends your session
+  on the spot: bring `notes.md` up to date and give the user your closing summary first, then run it as
+  your very last action (`--keep-tab` leaves the tab open). The user can also run it from any terminal.
 
 ## After a restart
 

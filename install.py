@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -88,49 +89,77 @@ def block_into(path, block):
         say("+", f"wrote the workflow's section into {path}")
 
 
+def codex_trusted(text, folder):
+    m = re.search(r'^\[projects\.(["\'])' + re.escape(str(folder)) + r'\1\]\s*$(.*?)(?=^\[|\Z)', text, re.M | re.S)
+    return bool(m and re.search(r'^\s*trust_level\s*=\s*"trusted"', m.group(2), re.M))
+
+
 def pretrust(root, found, ask, flag):
-    """Claude Code asks "trust this folder" once per repo and records the answer in ~/.claude.json. A reviewer or
-    worker that meets the question stops until the user answers it in that tab. Answering for every repo here is
-    the user's decision: asked outright (default no), or given with --trust-repos. Never implied by --yes."""
-    state = HOME / ".claude.json"
+    """Claude Code and Codex each ask "trust this folder" once per repo (a worktree counts as its main checkout)
+    and record the answer: Claude Code in ~/.claude.json, Codex in ~/.codex/config.toml. A reviewer or worker that
+    meets the question stops until the user answers it in that tab. Answering for every repo here is the user's
+    decision: asked outright (default no), or given with --trust-repos. Never implied by --yes."""
+    cstate, xstate = HOME / ".claude.json", HOME / ".codex" / "config.toml"
     try:
-        data = json.loads(state.read_text())
+        data = json.loads(cstate.read_text())
     except (OSError, ValueError):
         data = None
+    try:
+        xtext = xstate.read_text() if have("codex") else None
+    except OSError:
+        xtext = None
     projects = (data or {}).get("projects", {})
-    new = [d for d in found if not (projects.get(str(root / d)) or {}).get("hasTrustDialogAccepted")]
-    if not new:
+    new_c = [d for d in found if not (projects.get(str(root / d)) or {}).get("hasTrustDialogAccepted")] if have("claude") else []
+    # A repo Codex already has a table for (trusted or not) is left alone: a second table would break the file.
+    new_x = [d for d in found if not re.search(r'^\[projects\.["\']' + re.escape(str(root / d)) + r'["\']\]', xtext, re.M)] \
+        if xtext is not None else []
+    if data is None and new_c:
+        notes.append("Claude Code has not been run on this machine yet, so the installer cannot record folder trust for it: "
+                     "run `claude` once in each repo and accept \"trust this folder\"")
+        new_c = []
+    if have("codex") and xtext is None:
+        notes.append("Codex has not been run on this machine yet, so the installer cannot record folder trust for it: "
+                     "run `codex` once in each repo and accept its trust question")
+    if not new_c and not new_x:
         if found:
-            say("ok", "Claude Code already trusts every repo here")
+            say("ok", "every repo here is already trusted by the agent CLIs that ask (Claude Code, Codex)")
         return
-    manual = ("Claude Code asks \"trust this folder\" once per repo, and has not been answered for: " + ", ".join(new)
-              + ". Run `claude` once in each and accept, or Claude reviewers and workers on that repo stop at the prompt")
-    if data is None:
-        notes.append(manual + " (Claude Code has not been run on this machine yet, so the installer cannot record it)")
-        return
+    pending = "; ".join(f"{label}: {', '.join(v)}" for label, v in (("Claude Code", new_c), ("Codex", new_x)) if v)
+    manual = (f"folder trust has not been answered for ({pending}). Run that CLI once in each repo and accept, or its "
+              "reviewers and workers on that repo stop at the prompt")
     yes = flag
     if not yes and ask:
-        print(f"  Claude Code has not been told to trust: {', '.join(new)}")
-        print("  Trusting a repo lets Claude Code read, edit and run files in it, including the repo's own settings and hooks.")
+        print(f"  Not yet trusted ({pending})")
+        print("  Trusting a repo lets the agent CLI read, edit and run files in it, including the repo's own settings and hooks.")
         yes = input("  Mark these repos as trusted now, so no agent stops to ask? Only for code you know. [y/N] ").strip().lower() in ("y", "yes")
     if not yes:
         notes.append(manual + ", or run this installer again with --trust-repos")
         return
-    shutil.copy2(state, state.with_name(f".claude.json.bak-{STAMP}"))
-    data = json.loads(state.read_text())                      # again, as late as possible: Claude Code rewrites this file
-    for d in new:
-        data.setdefault("projects", {}).setdefault(str(root / d), {})["hasTrustDialogAccepted"] = True
-    tmp = state.with_name(".claude.json.orchestra-tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
-    os.replace(tmp, state)
-    time.sleep(1.5)
-    kept = json.loads(state.read_text()).get("projects", {})
-    lost = [d for d in new if not (kept.get(str(root / d)) or {}).get("hasTrustDialogAccepted")]
-    if lost:
-        notes.append("a running Claude Code session wrote over the trust setting for: " + ", ".join(lost)
-                     + ". Close your Claude Code sessions and run the installer again with --trust-repos")
-    say("+", f"Claude Code now trusts: {', '.join(d for d in new if d not in lost) or 'nothing new'} "
-             f"(previous file kept as .claude.json.bak-{STAMP})")
+    if new_c:
+        shutil.copy2(cstate, cstate.with_name(f".claude.json.bak-{STAMP}"))
+        data = json.loads(cstate.read_text())                 # again, as late as possible: Claude Code rewrites this file
+        for d in new_c:
+            data.setdefault("projects", {}).setdefault(str(root / d), {})["hasTrustDialogAccepted"] = True
+        tmp = cstate.with_name(".claude.json.orchestra-tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp, cstate)
+        time.sleep(1.5)
+        kept = json.loads(cstate.read_text()).get("projects", {})
+        lost = [d for d in new_c if not (kept.get(str(root / d)) or {}).get("hasTrustDialogAccepted")]
+        if lost:
+            notes.append("a running Claude Code session wrote over the trust setting for: " + ", ".join(lost)
+                         + ". Close your Claude Code sessions and run the installer again with --trust-repos")
+        say("+", f"Claude Code now trusts: {', '.join(d for d in new_c if d not in lost) or 'nothing new'} "
+                 f"(previous file kept as .claude.json.bak-{STAMP})")
+    if new_x:
+        shutil.copy2(xstate, xstate.with_name(f"config.toml.bak-{STAMP}"))
+        text = xstate.read_text()
+        add = "".join(f'\n[projects.{json.dumps(str(root / d))}]\ntrust_level = "trusted"\n' for d in new_x)
+        tmp = xstate.with_name("config.toml.orchestra-tmp")
+        tmp.write_text(text + ("" if text.endswith("\n") or not text else "\n") + add)
+        os.chmod(tmp, xstate.stat().st_mode & 0o777)
+        os.replace(tmp, xstate)
+        say("+", f"Codex now trusts: {', '.join(new_x)} (previous file kept as config.toml.bak-{STAMP})")
 
 
 # The team's fork of Herdr Power Tools: the pull request, Linear and container panels, the usage widget with
@@ -177,7 +206,7 @@ def main():
     p.add_argument("--root", help="the folder that holds your repos (default: the one already configured, else you are asked)")
     p.add_argument("--yes", action="store_true", help="do not ask anything; take the defaults")
     p.add_argument("--trust-repos", action="store_true",
-                   help="mark every repo in the folder as trusted for Claude Code, so its agents never stop at \"trust this folder\"")
+                   help="mark every repo in the folder as trusted for Claude Code and Codex, so their agents never stop at \"trust this folder\"")
     p.add_argument("--herdr-pack", metavar="URL_OR_DIR",
                    help="the team's fork of Herdr Power Tools (default: the one configured, else ../herdr-powertools)")
     p.add_argument("--no-deps", action="store_true", help="only report missing tools; do not install them with Homebrew")

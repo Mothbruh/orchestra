@@ -153,13 +153,22 @@ def available(shared, refresh=False):
     """{family: {ok, why, cli, tiers: {tier: model id or None}}} for this machine, cached for ten minutes."""
     reg = registry(shared)
     stamp = json.dumps(reg, sort_keys=True)
-    if not refresh and CACHE.exists() and time.time() - CACHE.stat().st_mtime < CACHE_SECONDS:
-        try:
-            c = json.loads(CACHE.read_text())
-            if c.get("stamp") == stamp:
-                return c["families"]
-        except (ValueError, KeyError):
-            pass
+    cached = None
+    try:
+        c = json.loads(CACHE.read_text())
+        cached = c["families"] if c.get("stamp") == stamp else None
+    except (OSError, ValueError, KeyError):
+        pass
+    if cached and not refresh and time.time() - CACHE.stat().st_mtime < CACHE_SECONDS:
+        return cached
+    try:
+        CACHE.parent.mkdir(parents=True, exist_ok=True)
+        open(CACHE, "a").close()
+    except OSError:
+        # An agent's command sandbox (Codex) keeps this process out of the cache folder. What a sandboxed check
+        # of the other CLIs' sign-ins reports cannot be relied on either, so the last answer stands.
+        if cached:
+            return cached
     out = {}
     for name, fam in reg["families"].items():
         ok, why, ids = probe(fam["cli"])
@@ -170,8 +179,10 @@ def available(shared, refresh=False):
         if ok and not any(tiers.values()):
             ok, why = False, "signed in, but it offers none of the models listed for it in models.json"
         out[name] = {"ok": ok, "why": why, "cli": fam["cli"], "label": fam.get("label", name), "tiers": tiers}
-    CACHE.parent.mkdir(parents=True, exist_ok=True)
-    CACHE.write_text(json.dumps({"stamp": stamp, "families": out}, indent=2) + "\n")
+    try:
+        CACHE.write_text(json.dumps({"stamp": stamp, "families": out}, indent=2) + "\n")
+    except OSError:
+        pass
     return out
 
 
@@ -340,11 +351,30 @@ def claude_untrusted(repo_dir):
     return not (projects.get(str(repo_dir)) or {}).get("hasTrustDialogAccepted")
 
 
+def codex_trusted(text, folder):
+    """True when Codex's config.toml text marks this folder as trusted."""
+    m = re.search(r'^\[projects\.(["\'])' + re.escape(str(folder)) + r'\1\]\s*$(.*?)(?=^\[|\Z)', text, re.M | re.S)
+    return bool(m and re.search(r'^\s*trust_level\s*=\s*"trusted"', m.group(2), re.M))
+
+
+def codex_untrusted(repo_dir):
+    """True when Codex would stop at "Trust this folder?" in this repo's worktrees. Like Claude Code it asks once
+    per repo (a worktree counts as its main checkout); the answer is in ~/.codex/config.toml. Read only."""
+    try:
+        return not codex_trusted((Path.home() / ".codex" / "config.toml").read_text(), repo_dir)
+    except OSError:
+        return True
+
+
 def trust_note(shared, repo_dir):
-    if available(shared).get("claude", {}).get("ok") and claude_untrusted(repo_dir):
-        print(f"{PROG}: Claude Code has never been trusted in {repo_dir}. Tell the user now: run `claude` once in that "
-              "folder and accept \"trust this folder\", or every Claude reviewer and worker on this repo stops at that prompt.",
-              file=sys.stderr)
+    """Warn about the folder-trust question of each vendor that can review or work on this machine."""
+    av, cfg = available(shared), config()
+    used = set((cfg.get("reviewers") or list(av)) + (cfg.get("workers") or list(av)))
+    for fam, cli, label, untrusted in (("claude", "claude", "Claude Code", claude_untrusted), ("codex", "codex", "Codex", codex_untrusted)):
+        if fam in used and av.get(fam, {}).get("ok") and untrusted(repo_dir):
+            print(f"{PROG}: {label} has never been trusted in {repo_dir}. Tell the user now: run `{cli}` once in that "
+                  f"folder and accept its trust question, or every {label} reviewer and worker on this repo stops at that prompt.",
+                  file=sys.stderr)
 
 
 def remove_worktree(repo_dir, wt):
@@ -436,18 +466,23 @@ def agent_argv(shared, family, model, role, tdir, wt, name, msg, report_cmd):
             return ["agy", "--model", model, "--mode", "auto", "--settings", cfg, "-i", msg]
         return ["agy", "--add-dir", str(tdir), "--add-dir", roles, "--model", model, "--mode", "auto", "--settings", cfg, "-i", msg]
     if cli in ("codex", "codex-oss"):
-        # Codex limits writes with its own sandbox instead of permission rules. Not yet run end to end
-        # (no signed-in Codex on the machine this was written on): treat as experimental.
-        argv = codex_base(reg, family, model, role) + ["-s", "workspace-write", "-a", "never"]
+        # Codex limits writes with its own sandbox instead of permission rules. Network access is on for every
+        # role: without it the sandbox also blocks the unix socket `hc` and `rex` talk to (tested with codex 0.172).
+        argv = codex_base(reg, family, model, role) + ["-s", "workspace-write", "-a", "never",
+                                                       "-c", "sandbox_workspace_write.network_access=true"]
         if role == "reviewer":
             # The ticket folder is the working root, so it is the only place a reviewer can write.
-            return argv + ["-C", str(tdir), "-c", "sandbox_workspace_write.network_access=true", "--search",
+            return argv + ["-C", str(tdir), "--search",
                            msg + f" Your working root is the ticket folder, the only place you can write; the code to "
                                  f"review is the worktree at {wt}: read it there (`git -C {wt} ...`)."]
-        r = subprocess.run(["git", "-C", str(wt), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                           text=True, capture_output=True)
-        gitdir = r.stdout.strip() or str(Path(wt) / ".git")     # a worktree commits into the main checkout's .git
-        return argv + ["-C", str(wt), "--add-dir", str(tdir), "--add-dir", gitdir, msg]
+
+        def gitpath(flag):
+            r = subprocess.run(["git", "-C", str(wt), "rev-parse", "--path-format=absolute", flag], text=True, capture_output=True)
+            return r.stdout.strip() or str(Path(wt) / ".git")
+        # A commit writes the worktree's own git folder (index, HEAD) and the main checkout's (objects, refs).
+        # Codex keeps the working root's git folder read-only unless it is named as a writable folder itself.
+        extra = [str(tdir)] + list(dict.fromkeys([gitpath("--absolute-git-dir"), gitpath("--git-common-dir")]))
+        return argv + ["-C", str(wt)] + [x for d in extra for x in ("--add-dir", d)] + [msg]
     die(f"models.json: family {family} has an unknown cli '{cli}'")
 
 
