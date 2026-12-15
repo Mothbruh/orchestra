@@ -120,7 +120,9 @@ $T/approved-<repo>      the commit the user approved for publishing
      with no real choice go in that summary as a list ("will apply unless you object").
    - Ask every other decision in this flow the same way: "did you mean ticket <ID>?", sign-off
      on a changed plan, approve or request changes on a diff.
-4. **Sign-off on the plan.** Apply the user's answers to `plan-1.md`, show them the result,
+4. **Sign-off on the plan.** Apply the user's answers to `plan-1.md`, then run
+   `$H plan <TICKET>`: it opens the plan for reading in a pane beside yours (it follows later
+   edits, and running it again replaces the pane). Ask for the sign-off after that,
    and only after they approve it run `$H approve-plan <TICKET>`. Editing the plan afterwards
    voids the approval.
 5. **Implement.** `$H work <TICKET>` starts one worker on a worker-tier model, picked at

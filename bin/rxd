@@ -680,6 +680,21 @@ def cmd_show(a):
               f"in the session '{a.ticket} {task['summary']}'", file=sys.stderr)
 
 
+def cmd_plan(a):
+    """Show the plan for reading in a split beside the orchestrator (nvim is for editing it)."""
+    task = load(a.ticket)
+    tdir = task_dir(a.ticket)
+    n = a.round or latest_round(tdir)
+    plan = tdir / f"plan-{n}.md"
+    if not plan.exists():
+        die(f"{plan} is missing")
+    orch = task.get("orchestrator")
+    if not orch:
+        die(f"{a.ticket}: no orchestrator is recorded")
+    rex("split", "-b", orch, "--focus=false", "--", *oc.md_viewer(plan))
+    print(json.dumps({"plan": str(plan)}))
+
+
 def cmd_approve(a):
     task = load(a.ticket)
     repo, info = pick_repo(task, a.repo)
@@ -778,6 +793,7 @@ def main():
     s = sub.add_parser("restore"); s.add_argument("--nudge", action="store_true"); s.set_defaults(fn=cmd_restore)
     s = sub.add_parser("close"); s.add_argument("ticket"); s.add_argument("--keep-worktree", action="store_true")
     s.set_defaults(fn=cmd_close)
+    s = sub.add_parser("plan"); s.add_argument("ticket"); s.add_argument("--round", type=int); s.set_defaults(fn=cmd_plan)
     s = sub.add_parser("waiting"); s.add_argument("ticket"); s.add_argument("--off", action="store_true")
     s.set_defaults(fn=lambda a: print("nothing to mark in Rex: make the question the last thing in your message"))
     s = sub.add_parser("adopt"); s.add_argument("ticket"); s.set_defaults(fn=cmd_adopt)

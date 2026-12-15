@@ -89,7 +89,7 @@ The rest of the flow:
 | 1 | The orchestrator looks for an existing Linear ticket, then creates the worktree and branch (named after the ticket) | Confirm the ticket |
 | 2 | It writes `plan-1.md` with you | Shape the plan |
 | 3 | Reviewers from two vendors read the plan against the code | Wait |
-| 4 | It asks you its merged review questions | Answer, then approve the plan |
+| 4 | It asks you its merged review questions, then opens the plan for reading (`leaf`) beside its own pane | Answer, then approve the plan |
 | 5 | A worker implements and commits locally | Wait |
 | 6 | nvim opens the diff | Review; approve or ask for changes |
 | 7 | It pushes and opens the pull request | Done |

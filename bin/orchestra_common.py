@@ -377,6 +377,15 @@ def trust_note(shared, repo_dir):
                   file=sys.stderr)
 
 
+def md_viewer(path):
+    """The command that shows a Markdown file for reading: leaf (reloads when the file changes), else glow, else less."""
+    if shutil.which("leaf"):
+        return ["leaf", "--watch", str(path)]
+    if shutil.which("glow"):
+        return ["glow", "-p", str(path)]
+    return ["less", str(path)]
+
+
 def remove_worktree(repo_dir, wt):
     """Remove a finished ticket's worktree if nothing in it is uncommitted. The branch stays. Returns a note."""
     if not Path(wt).exists():

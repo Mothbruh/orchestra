@@ -10,6 +10,7 @@ Herdr space per worktree. The general window in the Repos space is not tied to a
   hrd new [--model M]                        open a new ticket orchestrator tab in the Repos space
                                              (M: a family, an alias, a model id or family:model; see `hrd models`)
   hrd adopt <TICKET>                         make this session the orchestrator of an existing ticket
+  hrd plan <TICKET> [--round N] [--focus]    show the plan for reading (leaf) in a pane beside the orchestrator
   hrd waiting <TICKET> [--off]               mark the ticket's tab with "? " while a question waits for the user
   hrd restore                                after a reboot or restart: bring back every open ticket's orchestrator
   hrd close <TICKET> [--keep-worktree] [--keep-tab]   the ticket is finished: stop its agents, close its space and
@@ -531,6 +532,30 @@ def cmd_show(a):
     print(json.dumps({"diff": rng, **out}))
 
 
+def cmd_plan(a):
+    """Show the plan for reading in a pane beside the orchestrator (nvim is for editing it)."""
+    task = load(a.ticket)
+    tdir = task_dir(a.ticket)
+    n = a.round or latest_round(tdir)
+    plan = tdir / f"plan-{n}.md"
+    if not plan.exists():
+        die(f"{plan} is missing")
+    orch = task.get("orchestrator")
+    panes = {x["terminal"]: x["pane"] for s in spaces() for t in s["tabs"] for x in t["terminals"]}
+    if orch not in panes:
+        die(f"{a.ticket}: its orchestrator's pane was not found")
+    old = task.get("plan_pane")
+    if old in panes.values():
+        app("pane.close", pane=old)
+    out = app("pane.split", direction="right", pane=panes[orch], argv=oc.md_viewer(plan))
+    if not a.focus:
+        app("pane.focus", terminal=orch)             # the user answers in the orchestrator's pane
+    task = load(a.ticket)
+    task["plan_pane"] = out.get("pane")
+    (tdir / "task.json").write_text(json.dumps(task, indent=2) + "\n")
+    print(json.dumps({"plan": str(plan), **out}))
+
+
 def cmd_approve(a):
     task = load(a.ticket)
     repo, info = pick_repo(task, a.repo)
@@ -642,6 +667,8 @@ def main():
     s = sub.add_parser("close"); s.add_argument("ticket"); s.add_argument("--keep-worktree", action="store_true")
     s.add_argument("--keep-tab", action="store_true"); s.set_defaults(fn=cmd_close)
     s = sub.add_parser("adopt"); s.add_argument("ticket"); s.set_defaults(fn=cmd_adopt)
+    s = sub.add_parser("plan"); s.add_argument("ticket"); s.add_argument("--round", type=int)
+    s.add_argument("--focus", action="store_true"); s.set_defaults(fn=cmd_plan)
     s = sub.add_parser("waiting"); s.add_argument("ticket"); s.add_argument("--off", action="store_true"); s.set_defaults(fn=cmd_waiting)
 
     s = sub.add_parser("task"); s.add_argument("repo"); s.add_argument("ticket"); s.add_argument("summary")
