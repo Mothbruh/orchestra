@@ -10,6 +10,7 @@ Herdr space per worktree. The general window in the Repos space is not tied to a
   hrd new [--model M]                        open a new ticket orchestrator tab in the Repos space
                                              (M: a family, an alias, a model id or family:model; see `hrd models`)
   hrd adopt <TICKET>                         make this session the orchestrator of an existing ticket
+  hrd waiting <TICKET> [--off]               mark the ticket's tab with "? " while a question waits for the user
   hrd restore                                after a reboot or restart: bring back every open ticket's orchestrator
   hrd close <TICKET> [--keep-worktree] [--keep-tab]   the ticket is finished: stop its agents, close its space and
                                              its orchestrator's tab, remove its worktree (from any terminal)
@@ -372,6 +373,18 @@ def cmd_close(a):
         sh(["herdr-app", "do", "tab.close", json.dumps({"id": tab, "confirmed": True})], check=False)
 
 
+def cmd_waiting(a):
+    """Mark the ticket's tab as waiting for the user's answer ("? " in front of its name), or clear the mark."""
+    task = load(a.ticket)
+    t = task.get("orchestrator")
+    tab = tab_of(t)[1] if t else None
+    if not tab:
+        die(f"{a.ticket}: its orchestrator's tab was not found")
+    name = f"{a.ticket} {task['summary']}"
+    app("tab.rename", id=tab, name=name[:60] if a.off else ("? " + name)[:60])
+    print("mark cleared" if a.off else "tab marked as waiting for the user; clear it with --off when they answer")
+
+
 def cmd_adopt(a):
     task = load(a.ticket)
     me = claim(a.ticket, task["summary"], task_dir(a.ticket))
@@ -629,6 +642,7 @@ def main():
     s = sub.add_parser("close"); s.add_argument("ticket"); s.add_argument("--keep-worktree", action="store_true")
     s.add_argument("--keep-tab", action="store_true"); s.set_defaults(fn=cmd_close)
     s = sub.add_parser("adopt"); s.add_argument("ticket"); s.set_defaults(fn=cmd_adopt)
+    s = sub.add_parser("waiting"); s.add_argument("ticket"); s.add_argument("--off", action="store_true"); s.set_defaults(fn=cmd_waiting)
 
     s = sub.add_parser("task"); s.add_argument("repo"); s.add_argument("ticket"); s.add_argument("summary")
     s.set_defaults(fn=cmd_task)

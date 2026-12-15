@@ -101,13 +101,18 @@ $T/approved-<repo>      the commit the user approved for publishing
 3. **Present the reviews as Q1 to QN.** Read every report in full. Merge them into one
    numbered list, most important first. Say which reviewer raised each point and what none of
    them verified. Do not settle a disagreement quietly.
-   - If you have a tool that asks the user interactive multiple-choice questions (Claude
-     Code: `AskUserQuestion`), use it: one question per decision, the recommended option first
-     and marked "(Recommended)", each option's effect and cost in its description. Where
-     reviewers disagree, each position is its own option and names the reviewer. Ask in
-     batches of at most four and apply each batch's answers before the next.
-   - If you have no such tool, ask the same way in text: numbered questions with lettered
-     options, the recommended one first, at most four per message.
+   - If you have a tool that asks the user interactive multiple-choice questions and waits
+     for the answer (Claude Code: `AskUserQuestion`), use it: one question per decision, the
+     recommended option first and marked "(Recommended)", each option's effect and cost in
+     its description. Where reviewers disagree, each position is its own option and names
+     the reviewer. Ask in batches of at most four and apply each batch's answers before the next.
+     Antigravity: the tool is `ask_question`.
+   - Call the tool in the same turn as your report, as the last thing you do. A message that
+     says there are questions and then ends without the tool call leaves the user with nothing
+     to answer: if you notice your turn is about to end that way, make the call instead.
+   - Otherwise ask in text, as described under "Asking without a question tool" below.
+     Codex: your `request_user_input` tool does not wait for an answer here (it prints the
+     question and returns), so do not use it.
    - Each question stands alone: start it with its number (`Q3.`), name the file or
      component, and say in one clause what the choice fixes.
    - Before the first question, write a short summary: how many questions there are, each
@@ -183,6 +188,22 @@ the result.
   stay. Never run it on your own judgment. In Herdr it also closes your own tab, which ends your session
   on the spot: bring `notes.md` up to date and give the user your closing summary first, then run it as
   your very last action (`--keep-tab` leaves the tab open). The user can also run it from any terminal.
+
+## Asking without a question tool
+
+This is for every question or sign-off you need from the user (the ticket, review questions,
+plan approval, the diff verdict, whether the ticket is finished) when you have no tool that
+shows the question and waits.
+
+- Say what you have to report first. The questions come last, so they are what the user sees
+  at the bottom of the tab.
+- Start the block with this line on its own: `>>> YOUR ANSWER IS NEEDED (<n> question(s))`.
+- Then numbered questions (`Q1.`), each with lettered options, the recommended one first and
+  marked "(Recommended)", each option with its effect in one clause. At most four questions.
+- End with one line that shows how to answer, for example: `Reply like: 1a 2b, or in your own words.`
+- Write nothing after that line, and stop. Do not go on with work that depends on the answer.
+- In Herdr, run `$H waiting <TICKET>` just before you send the message: it puts "? " in front
+  of the tab's name. When the user answers, run `$H waiting <TICKET> --off` before anything else.
 
 ## After a restart
 

@@ -778,6 +778,8 @@ def main():
     s = sub.add_parser("restore"); s.add_argument("--nudge", action="store_true"); s.set_defaults(fn=cmd_restore)
     s = sub.add_parser("close"); s.add_argument("ticket"); s.add_argument("--keep-worktree", action="store_true")
     s.set_defaults(fn=cmd_close)
+    s = sub.add_parser("waiting"); s.add_argument("ticket"); s.add_argument("--off", action="store_true")
+    s.set_defaults(fn=lambda a: print("nothing to mark in Rex: make the question the last thing in your message"))
     s = sub.add_parser("adopt"); s.add_argument("ticket"); s.set_defaults(fn=cmd_adopt)
 
     s = sub.add_parser("find"); s.add_argument("words", nargs="+"); s.set_defaults(fn=cmd_find)
